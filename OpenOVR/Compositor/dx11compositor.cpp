@@ -326,7 +326,8 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 	sourceRegion.back = 1;
 
 	// Bounds describe an inverted image so copy texture using pixel shader inverting on copy
-	if (bounds && bounds->vMin > bounds->vMax && oovr_global_configuration.InvertUsingShaders() && !swapchain_rtvs.empty()) {
+	// Invoke only passes bounds when inverting here (flipped bounds, or invertUsingShaders forcing it)
+	if (bounds && bounds->vMin > bounds->vMax && !swapchain_rtvs.empty()) {
 		auto* src = (ID3D11Texture2D*)texture->handle;
 
 		// A TYPELESS source (e.g. Unity's R8G8B8A8_TYPELESS) needs an explicit format, or CreateShaderResourceView fails with E_INVALIDARG.

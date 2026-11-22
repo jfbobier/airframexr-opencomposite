@@ -42,6 +42,10 @@ public:
 	virtual void ResetSubmitContext() {};
 
 protected:
+	// True if CopyToSwapchain can flip vertically-inverted bounds itself. A negative imageRect height is
+	// invalid in OpenXR (XR_ERROR_SWAPCHAIN_RECT_INVALID), so such compositors always flip in the copy.
+	virtual bool CanInvertInCopy() { return false; }
+
 	virtual void CopyToSwapchain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, std::optional<XruEye> eye, vr::EVRSubmitFlags submitFlags) = 0;
 
 	XrSwapchain chain = XR_NULL_HANDLE;
