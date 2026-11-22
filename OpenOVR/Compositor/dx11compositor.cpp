@@ -329,7 +329,15 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 	if (bounds && bounds->vMin > bounds->vMax && oovr_global_configuration.InvertUsingShaders() && !swapchain_rtvs.empty()) {
 		auto* src = (ID3D11Texture2D*)texture->handle;
 
-		OOVR_FAILED_DX_ABORT(device->CreateShaderResourceView(src, nullptr, &quad_texture_view));
+		// A TYPELESS source (e.g. Unity's R8G8B8A8_TYPELESS) needs an explicit format, or CreateShaderResourceView fails with E_INVALIDARG.
+		// Read it with the swapchain's format so the copy is a colour-exact passthrough.
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+		srvDesc.Format = (DXGI_FORMAT)createInfo.format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		DxgiFormatInfo srcInfo = {};
+		bool typeless = GetFormatInfo(srcDesc.Format, srcInfo) && srcDesc.Format == srcInfo.typeless;
+		OOVR_FAILED_DX_ABORT(device->CreateShaderResourceView(src, typeless ? &srvDesc : nullptr, &quad_texture_view));
 
 		float blend_factor[4] = { 1.f, 1.f, 1.f, 1.f };
 		context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -350,7 +358,11 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 		context->RSGetState(&pRSState);
 		context->RSSetState(nullptr);
 
+		// The quad covers the whole source texture (sized to src); shift it so this eye's bounds land on the swapchain.
+		// Shader samples u = screen x and v = 1 - screen y, so the top row samples vMin and the left column uMin.
 		D3D11_VIEWPORT viewport = CD3D11_VIEWPORT(src, swapchain_rtvs[currentIndex]);
+		viewport.TopLeftX = -bounds->uMin * viewport.Width;
+		viewport.TopLeftY = -(1.0f - bounds->vMin) * viewport.Height;
 		context->RSSetViewports(1, &viewport);
 		D3D11_RECT rects[1];
 		rects[0].top = 0;
