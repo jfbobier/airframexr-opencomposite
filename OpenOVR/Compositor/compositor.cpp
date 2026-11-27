@@ -13,9 +13,10 @@ Compositor::~Compositor()
 
 void Compositor::Invoke(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XrSwapchainSubImage& subImage, std::optional<XruEye> eye, vr::EVRSubmitFlags submitFlags)
 {
-	bool invertInCompositor = oovr_global_configuration.InvertUsingShaders();
 	if (bounds && bounds->vMin == 0.0f && bounds->vMax == 1.0f && bounds->uMin == 0.0f && bounds->uMax == 1.0f)
 		bounds = nullptr;
+	bool flipped = bounds && bounds->vMin > bounds->vMax;
+	bool invertInCompositor = oovr_global_configuration.InvertUsingShaders() || (flipped && CanInvertInCopy());
 	CopyToSwapchain(texture, invertInCompositor ? bounds : nullptr, eye, submitFlags);
 	subImage.swapchain = GetSwapChain();
 	subImage.imageArrayIndex = 0; // This is *not* the swapchain index
