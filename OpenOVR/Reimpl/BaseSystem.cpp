@@ -212,7 +212,34 @@ void BaseSystem::GetOutputDevice(uint64_t* pnDevice, ETextureType textureType, V
 #endif
 		break;
 	}
+	case TextureType_DirectX:
+	case TextureType_DirectX12: {
+		// The adapter the runtime renders on, as SteamVR answers for D3D: its LUID, so the game creates its device on the same GPU
+		// (it got nothing before, and took the default adapter, a wrong one on a PC with two GPUs)
+		*pnDevice = 0;
+#if defined(SUPPORT_DX)
+		static_assert(sizeof(LUID) == sizeof(uint64_t), "LUID is 64 bits");
+		LUID luid = {};
+		bool found = false;
+		if (xr_ext->xrGetD3D11GraphicsRequirementsKHR_Available()) {
+			XrGraphicsRequirementsD3D11KHR req = { XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR };
+			found = XR_SUCCEEDED(xr_ext->xrGetD3D11GraphicsRequirementsKHR(xr_instance, xr_system, &req));
+			luid = req.adapterLuid;
+		}
+		if (!found && xr_ext->xrGetD3D12GraphicsRequirementsKHR_Available()) {
+			XrGraphicsRequirementsD3D12KHR req = { XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR };
+			found = XR_SUCCEEDED(xr_ext->xrGetD3D12GraphicsRequirementsKHR(xr_instance, xr_system, &req));
+			luid = req.adapterLuid;
+		}
+		if (found)
+			memcpy(pnDevice, &luid, sizeof(luid));
+		else
+			OOVR_LOG_ONCE("GetOutputDevice: the runtime gave no D3D adapter");
+#endif
+		break;
+	}
 	default:
+		*pnDevice = 0; // "If an error occurs the device will be set to 0"
 		OOVR_LOGF("Unsupported texture type for GetOutputDevice %d", textureType);
 	}
 }

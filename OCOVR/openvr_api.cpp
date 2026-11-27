@@ -27,6 +27,9 @@ static bool running;
 static bool running_ovr; // are we in an apptype which uses LibOVR?
 static uint32_t current_init_token = 1;
 static EVRApplicationType current_apptype;
+// VR_Init calls the running session serves: a later one in the same process (a background client next to the game's
+// scene, e.g. ARK and ADE) shares it, and only the last VR_Shutdown ends it
+static int init_clients = 0;
 
 static alternativeCoreFactory_t alternativeCoreFactory = nullptr;
 
@@ -119,9 +122,7 @@ VR_INTERFACE void* VR_CALLTYPE VR_GetGenericInterface(const char* interfaceVersi
 
 	if (!valid_apptypes_success) {
 		valid_apptypes = 1ull << VRApplication_Scene;
-#ifndef _WIN32
-		valid_apptypes |= (1ull << VRApplication_Background); // Proton uses this
-#endif
+		valid_apptypes |= (1ull << VRApplication_Background); // Proton uses this; Windows games too (AirFrameXR fork)
 	}
 
 	if ((valid_apptypes & (1ull << current_apptype)) == 0) {
@@ -238,7 +239,10 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal(EVRInitError* peError, EVRAppl
 VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError* peError, EVRApplicationType eApplicationType, const char* pStartupInfo)
 {
 	OOVR_LOG_ONCEF("Initializing OpenComposite - revision %s", OC_VERSION);
-	BaseClientCore::appType = eApplicationType;
+	// Not while a session runs: a background client sharing the game's session must not turn the game into a background
+	// app (BaseCompositor::Submit aborts for those)
+	if (!running)
+		BaseClientCore::appType = eApplicationType;
 	if (peError) {
 		*peError = VRInitError_None;
 	}
@@ -270,19 +274,28 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal2(EVRInitError* peError, EVRApp
 		return current_init_token;
 	}
 
-	if (eApplicationType != VRApplication_Scene)
-#ifndef _WIN32
-		if (eApplicationType != VRApplication_Background) // Proton uses this
-#endif
-			ERR("Cannot init VR: unsupported apptype " + to_string(eApplicationType));
+	// Background: Proton uses it, and Windows games start one too (ARK and ADE, an Unreal game, after its scene; it aborted
+	// here on Windows). Under SteamVR, which games run next to, it is served like any client.
+	if (eApplicationType != VRApplication_Scene && eApplicationType != VRApplication_Background)
+		ERR("Cannot init VR: unsupported apptype " + to_string(eApplicationType));
 
-	if (running)
-		ERR("Cannot init VR: Already running!");
+	// A second client in the same process shares the running session (it aborted with "Already running"). A scene client
+	// joining a background session makes it a scene session.
+	if (running) {
+		init_clients++;
+		if (eApplicationType == VRApplication_Scene && current_apptype != VRApplication_Scene) {
+			current_apptype = VRApplication_Scene;
+			BaseClientCore::appType = VRApplication_Scene;
+		}
+		OOVR_LOGF("VR_Init (apptype %d) shares the running session: %d clients", eApplicationType, init_clients);
+		return current_init_token;
+	}
 
 	running_ovr = true;
 
 	current_apptype = eApplicationType;
 	running = true;
+	init_clients = 1;
 
 	// TODO seperate this from the rest of dllmain
 	IBackend* backend = DrvOpenXR::CreateOpenXRBackend(pStartupInfo);
@@ -360,6 +373,14 @@ VR_INTERFACE const char* VR_CALLTYPE VR_RuntimePath()
 
 VR_INTERFACE void VR_CALLTYPE VR_ShutdownInternal()
 {
+	// Another client of this process still uses the session (see init_clients)
+	if (running && init_clients > 1) {
+		init_clients--;
+		OOVR_LOGF("VR_Shutdown of one client: the session stays for the other %d", init_clients);
+		return;
+	}
+	init_clients = 0;
+
 	OOVR_LOG("OpenComposite shutdown");
 
 	// Reset interfaces
