@@ -664,8 +664,11 @@ void XrBackend::RecordFrameTiming(std::chrono::steady_clock::time_point callTime
  */
 bool XrBackend::GetFrameTiming(OOVR_Compositor_FrameTiming* pTiming, uint32_t unFramesAgo)
 {
-	// Zero everything except the size field
-	memset(reinterpret_cast<unsigned char*>(pTiming) + sizeof(pTiming->m_nSize), 0, pTiming->m_nSize - sizeof(pTiming->m_nSize));
+	// Zero everything except the size field, within our struct: a game that passes a garbage size (F1 23, upstream MR !114)
+	// made this memset run past the struct, or wrap around when the size was smaller than the size field itself.
+	const uint32_t zeroSize = std::min<uint32_t>(pTiming->m_nSize, sizeof(OOVR_Compositor_FrameTiming));
+	if (zeroSize > sizeof(pTiming->m_nSize))
+		memset(reinterpret_cast<unsigned char*>(pTiming) + sizeof(pTiming->m_nSize), 0, zeroSize - sizeof(pTiming->m_nSize));
 
 	if (pTiming->m_nSize >= sizeof(IVRCompositor_018::Compositor_FrameTiming)) {
 		pTiming->m_flSystemTimeInSeconds = frameSubmitTimeUs;
