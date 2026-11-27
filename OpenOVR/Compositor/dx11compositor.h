@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dxblit.h"
 #include "dxcompositor.h"
 
 class DX11Compositor : public Compositor {
@@ -24,13 +25,20 @@ protected:
 
 	bool CheckChainCompatible(D3D11_TEXTURE2D_DESC& inputDesc, vr::EColorSpace colourSpace);
 
+	// The full-screen draw into swapchain image `index` that flips (inverted bounds) or converts (plan.copy false) a slice of `tex`
+	void DrawToSwapchain(ID3D11Texture2D* tex, UINT slice, const vr::VRTextureBounds_t* bounds, bool flipped, uint32_t index);
+
 	ID3D11Device* device = nullptr;
 	ID3D11DeviceContext* context = nullptr;
 
-	ID3D11ShaderResourceView* quad_texture_view;
-	ID3D11SamplerState* quad_sampleState;
-	ID3D11VertexShader* fs_vshader;
-	ID3D11PixelShader* fs_pshader;
+	ID3D11SamplerState* quad_sampleState = nullptr;
+	ID3D11VertexShader* fs_vshader = nullptr;
+	ID3D11VertexShader* fs_vshader_noflip = nullptr;
+	ID3D11PixelShader* fs_pshader = nullptr;
+	ID3D11PixelShader* fs_pshader_lin = nullptr;
+
+	// The swapchain format and whether a copy or a draw fills it (set with the swapchain)
+	DxBlitPlan plan;
 
 	std::vector<XrSwapchainImageD3D11KHR> imagesHandles;
 	std::vector<ID3D11RenderTargetView*> swapchain_rtvs;

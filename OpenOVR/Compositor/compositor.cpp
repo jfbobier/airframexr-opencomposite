@@ -3,6 +3,8 @@
 #include "../Misc/Config.h"
 #include "compositor.h"
 
+#include <algorithm>
+
 Compositor::~Compositor()
 {
 	if (chain) {
@@ -22,6 +24,28 @@ void Compositor::Invoke(const vr::Texture_t* texture, const vr::VRTextureBounds_
 	subImage.imageArrayIndex = 0; // This is *not* the swapchain index
 	XrExtent2Di src = GetSrcSize();
 	CalculateViewport(invertInCompositor ? nullptr : bounds, src.width, src.height, true, subImage.imageRect);
+}
+
+bool Compositor::RuntimeOffersFormat(int64_t format)
+{
+	// Read per session: a game can restart it, and only swapchain creation (rare) asks.
+	static XrSession listedFor = XR_NULL_HANDLE;
+	static std::vector<int64_t> formats;
+	XrSession session = xr_session.get();
+	if (session != listedFor) {
+		formats.clear();
+		uint32_t count = 0;
+		if (XR_SUCCEEDED(xrEnumerateSwapchainFormats(session, 0, &count, nullptr)) && count) {
+			formats.resize(count);
+			if (!XR_SUCCEEDED(xrEnumerateSwapchainFormats(session, count, &count, formats.data())))
+				formats.clear();
+			formats.resize(formats.empty() ? 0 : count);
+		}
+		listedFor = session;
+	}
+	if (formats.empty())
+		return true;
+	return std::find(formats.begin(), formats.end(), format) != formats.end();
 }
 
 bool Compositor::CalculateViewport(const vr::VRTextureBounds_t* ptrBounds, int32_t width, int32_t height, bool supportsInvert, XrRect2Di& viewport)

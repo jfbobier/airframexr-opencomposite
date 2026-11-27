@@ -11,30 +11,8 @@
 
 #pragma comment(lib, "d3dcompiler.lib")
 
-constexpr char fs_shader_code[] = R"_(
-Texture2D shaderTexture : register(t0);
-
-SamplerState SampleType : register(s0);
-
-struct psIn {
-	float4 pos : SV_POSITION;
-	float2 tex : TEXCOORD0;
-};
-
-psIn vs_fs(uint vI : SV_VERTEXID)
-{
-	psIn output;
-    output.tex = float2(vI&1,vI>>1);
-    output.pos = float4((output.tex.x-0.5f)*2,-(output.tex.y-0.5f)*2,0,1);
-	output.tex.y = 1.0f - output.tex.y;
-	return output;
-}
-
-float4 ps_fs(psIn inputPS) : SV_TARGET
-{
-	float4 textureColor = shaderTexture.Sample(SampleType, inputPS.tex);
-	return textureColor;
-})_";
+// The draw that flips or converts (dxblit.h, shared with the D3D12 compositor)
+#include "dxblit.h"
 
 static void XTrace(LPCSTR lpszFormat, ...)
 {
@@ -105,11 +83,21 @@ DX11Compositor::DX11Compositor(ID3D11Texture2D* initial)
 	initial->GetDevice(&device);
 	device->GetImmediateContext(&context);
 
-	// Shaders for inverting copy
-	ID3DBlob* fs_vert_shader_blob = d3d_compile_shader(fs_shader_code, "vs_fs", "vs_5_0");
-	ID3DBlob* fs_pixel_shader_blob = d3d_compile_shader(fs_shader_code, "ps_fs", "ps_5_0");
-	OOVR_FAILED_DX_ABORT(device->CreateVertexShader(fs_vert_shader_blob->GetBufferPointer(), fs_vert_shader_blob->GetBufferSize(), nullptr, &fs_vshader));
-	OOVR_FAILED_DX_ABORT(device->CreatePixelShader(fs_pixel_shader_blob->GetBufferPointer(), fs_pixel_shader_blob->GetBufferSize(), nullptr, &fs_pshader));
+	// Shaders for the draw that flips (inverted bounds) or converts (a format the runtime can't take as is)
+	auto makeVs = [&](const char* entry, ID3D11VertexShader** out) {
+		ID3DBlob* blob = d3d_compile_shader(oc_dx_blit_hlsl, entry, "vs_5_0");
+		OOVR_FAILED_DX_ABORT(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out));
+		blob->Release();
+	};
+	auto makePs = [&](const char* entry, ID3D11PixelShader** out) {
+		ID3DBlob* blob = d3d_compile_shader(oc_dx_blit_hlsl, entry, "ps_5_0");
+		OOVR_FAILED_DX_ABORT(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out));
+		blob->Release();
+	};
+	makeVs("vs_fs", &fs_vshader);
+	makeVs("vs_fs_noflip", &fs_vshader_noflip);
+	makePs("ps_fs", &fs_pshader);
+	makePs("ps_fs_lin", &fs_pshader_lin);
 
 	// Create a texture sampler state description.
 	D3D11_SAMPLER_DESC samplerDesc;
@@ -143,6 +131,10 @@ DX11Compositor::~DX11Compositor()
 
 	resolvedMSAATextures.clear();
 
+	for (IUnknown* obj : std::initializer_list<IUnknown*>{ fs_vshader, fs_vshader_noflip, fs_pshader, fs_pshader_lin, quad_sampleState })
+		if (obj)
+			obj->Release();
+
 	context->Release();
 	device->Release();
 }
@@ -155,6 +147,7 @@ void DX11Compositor::CheckCreateSwapChain(const vr::Texture_t* texture, const vr
 
 	D3D11_TEXTURE2D_DESC srcDesc;
 	src->GetDesc(&srcDesc);
+	const D3D11_TEXTURE2D_DESC fullDesc = srcDesc; // before the bounds shrink it: the MSAA resolve targets match the source
 
 	if (bounds) {
 		if (std::fabs(bounds->uMax - bounds->uMin) > 0.1)
@@ -219,11 +212,13 @@ void DX11Compositor::CheckCreateSwapChain(const vr::Texture_t* texture, const vr
 			break;
 		}
 
-		DXGI_FORMAT type = useLinearFormat ? info.linear : info.srgb;
-
-		if (type == DXGI_FORMAT_UNKNOWN) {
-			OOVR_ABORTF("Invalid DXGI target format found: useLinear=%d type=DXGI_FORMAT_UNKNOWN fmt=%d", useLinearFormat, srcDesc.Format);
-		}
+		// The source's own variant when the runtime takes it (a copy, as before); else R16G16B16A16_FLOAT or R8G8B8A8 and a draw
+		// converts (formats the runtime doesn't list, and display-encoded values without an sRGB variant, which aborted before)
+		plan = PlanDxBlit(srcDesc.Format, info.srgb, info.linear, info.typeless, info.bpc, !useLinearFormat,
+		    [](DXGI_FORMAT f) { return RuntimeOffersFormat(f); });
+		DXGI_FORMAT type = plan.swapchain;
+		OOVR_LOGF("Swapchain format %d for texture format %d (colour space %d): %s%s", type, srcDesc.Format, texture->eColorSpace,
+		    plan.copy ? "copied" : "converted by a draw", plan.linearize ? ", sRGB decoded when drawn" : "");
 
 		// Set aside the old format for checking later
 		createInfoFormat = srcDesc.Format;
@@ -263,8 +258,16 @@ void DX11Compositor::CheckCreateSwapChain(const vr::Texture_t* texture, const vr
 
 		if (srcDesc.SampleDesc.Count > 1) {
 			OOVR_LOGF("Creating resolver textures for MSAA source with sample count x%d", srcDesc.SampleDesc.Count);
-			D3D11_TEXTURE2D_DESC resDesc = srcDesc;
+			// One slice, one mip, the source's full size (not the bounds'), readable by the draw
+			D3D11_TEXTURE2D_DESC resDesc = fullDesc;
 			resDesc.SampleDesc.Count = 1;
+			resDesc.SampleDesc.Quality = 0;
+			resDesc.MipLevels = 1;
+			resDesc.ArraySize = 1;
+			resDesc.Usage = D3D11_USAGE_DEFAULT;
+			resDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			resDesc.CPUAccessFlags = 0;
+			resDesc.MiscFlags = 0;
 
 			resolvedMSAATextures.resize(imageCount, nullptr);
 
@@ -311,108 +314,163 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 	if (res == XR_TIMEOUT_EXPIRED)
 		OOVR_ABORTF("xrWaitSwapchainImage timeout");
 
-	// Copy the source to the destination image
-	D3D11_BOX sourceRegion;
-	if (bounds) {
-		sourceRegion.left = bounds->uMin == 0.0f ? 0 : createInfo.width;
-		sourceRegion.right = bounds->uMin == 0.0f ? createInfo.width : createInfo.width * 2;
-	} else {
-		sourceRegion.left = 0;
-		sourceRegion.right = createInfo.width;
+	// Apparently SteamVR supports apps just sending array textures without specifying what's what.
+	const UINT arrayIndex = (srcDesc.ArraySize > 1 && eye.has_value()) ? static_cast<UINT>(*eye) : 0;
+
+	// An MSAA source is resolved first (into a one-slice texture), then copied or drawn like any other
+	ID3D11Texture2D* readTex = src;
+	UINT readSlice = arrayIndex;
+	UINT readMips = srcDesc.MipLevels;
+	if (srcDesc.SampleDesc.Count > 1) {
+		context->ResolveSubresource(resolvedMSAATextures[currentIndex], 0, src, D3D11CalcSubresource(0, arrayIndex, srcDesc.MipLevels), plan.view);
+		readTex = resolvedMSAATextures[currentIndex];
+		readSlice = 0;
+		readMips = 1;
 	}
-	sourceRegion.top = 0;
-	sourceRegion.bottom = createInfo.height;
-	sourceRegion.front = 0;
-	sourceRegion.back = 1;
 
-	// Bounds describe an inverted image so copy texture using pixel shader inverting on copy
 	// Invoke only passes bounds when inverting here (flipped bounds, or invertUsingShaders forcing it)
-	if (bounds && bounds->vMin > bounds->vMax && !swapchain_rtvs.empty()) {
-		auto* src = (ID3D11Texture2D*)texture->handle;
-
-		// A TYPELESS source (e.g. Unity's R8G8B8A8_TYPELESS) needs an explicit format, or CreateShaderResourceView fails with E_INVALIDARG.
-		// Read it with the swapchain's format so the copy is a colour-exact passthrough.
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		srvDesc.Format = (DXGI_FORMAT)createInfo.format;
-		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Texture2D.MipLevels = 1;
-		DxgiFormatInfo srcInfo = {};
-		bool typeless = GetFormatInfo(srcDesc.Format, srcInfo) && srcDesc.Format == srcInfo.typeless;
-		OOVR_FAILED_DX_ABORT(device->CreateShaderResourceView(src, typeless ? &srvDesc : nullptr, &quad_texture_view));
-
-		float blend_factor[4] = { 1.f, 1.f, 1.f, 1.f };
-		context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-
-		UINT numViewPorts;
-		context->RSGetViewports(&numViewPorts, nullptr);
-		std::vector<D3D11_VIEWPORT> viewports;
-		viewports.resize(numViewPorts);
-		context->RSGetViewports(&numViewPorts, viewports.data());
-
-		UINT numScissors;
-		context->RSGetScissorRects(&numScissors, nullptr);
-		std::vector<D3D11_RECT> scissors;
-		scissors.resize(numScissors);
-		context->RSGetScissorRects(&numScissors, scissors.data());
-
-		ID3D11RasterizerState* pRSState;
-		context->RSGetState(&pRSState);
-		context->RSSetState(nullptr);
-
-		// The quad covers the whole source texture (sized to src); shift it so this eye's bounds land on the swapchain.
-		// Shader samples u = screen x and v = 1 - screen y, so the top row samples vMin and the left column uMin.
-		D3D11_VIEWPORT viewport = CD3D11_VIEWPORT(src, swapchain_rtvs[currentIndex]);
-		viewport.TopLeftX = -bounds->uMin * viewport.Width;
-		viewport.TopLeftY = -(1.0f - bounds->vMin) * viewport.Height;
-		context->RSSetViewports(1, &viewport);
-		D3D11_RECT rects[1];
-		rects[0].top = 0;
-		rects[0].left = 0;
-		rects[0].bottom = createInfo.height;
-		rects[0].right = createInfo.width;
-		context->RSSetScissorRects(1, rects);
-
-		// Set up for rendering
-		context->OMSetRenderTargets(1, &swapchain_rtvs[currentIndex], nullptr);
-		float clear_colour[4] = { 0.f, 0.f, 0.f, 0.f };
-		context->ClearRenderTargetView(swapchain_rtvs[currentIndex], clear_colour);
-
-		// Set the active shaders and constant buffers.
-		context->PSSetShaderResources(0, 1, &quad_texture_view);
-		context->VSSetShader(fs_vshader, nullptr, 0);
-		context->PSSetShader(fs_pshader, nullptr, 0);
-		context->PSSetSamplers(0, 1, &quad_sampleState);
-
-		// Set up the mesh's information
-		D3D11_PRIMITIVE_TOPOLOGY currTopology;
-		context->IAGetPrimitiveTopology(&currTopology);
-		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-		context->Draw(4, 0);
-		context->IASetPrimitiveTopology(currTopology);
-		quad_texture_view->Release();
-
-		if (numViewPorts)
-			context->RSSetViewports(numViewPorts, viewports.data());
-		if (numScissors)
-			context->RSSetScissorRects(numScissors, scissors.data());
-
-		context->RSSetState(pRSState);
+	bool flipped = bounds && bounds->vMin > bounds->vMax;
+	if ((flipped || !plan.copy) && !swapchain_rtvs.empty()) {
+		DrawToSwapchain(readTex, readSlice, bounds, flipped, currentIndex);
 	} else {
-		// Apparently SteamVR supports apps just sending array textures without specifying what's what.
-		const int arrayIndex = (srcDesc.ArraySize > 1 && eye.has_value()) ? static_cast<int>(*eye) : 0;
-		if (srcDesc.SampleDesc.Count > 1) {
-			D3D11_TEXTURE2D_DESC resDesc = srcDesc;
-			resDesc.SampleDesc.Count = 1;
-			context->ResolveSubresource(resolvedMSAATextures[currentIndex], 0, src, arrayIndex, resDesc.Format);
-			context->CopySubresourceRegion(imagesHandles[currentIndex].texture, 0, 0, 0, 0, resolvedMSAATextures[currentIndex], arrayIndex, &sourceRegion);
+		// Copy the source to the destination image
+		D3D11_BOX sourceRegion;
+		if (bounds) {
+			sourceRegion.left = bounds->uMin == 0.0f ? 0 : createInfo.width;
+			sourceRegion.right = bounds->uMin == 0.0f ? createInfo.width : createInfo.width * 2;
 		} else {
-			context->CopySubresourceRegion(imagesHandles[currentIndex].texture, 0, 0, 0, 0, src, arrayIndex, &sourceRegion);
+			sourceRegion.left = 0;
+			sourceRegion.right = createInfo.width;
 		}
+		sourceRegion.top = 0;
+		sourceRegion.bottom = createInfo.height;
+		sourceRegion.front = 0;
+		sourceRegion.back = 1;
+
+		context->CopySubresourceRegion(imagesHandles[currentIndex].texture, 0, 0, 0, 0, readTex, D3D11CalcSubresource(0, readSlice, readMips), &sourceRegion);
 	}
 
 	// Release the swapchain - OpenXR will use the last-released image in a swapchain
 	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
 	OOVR_FAILED_XR_ABORT(xrReleaseSwapchainImage(chain, &releaseInfo));
+}
+
+void DX11Compositor::DrawToSwapchain(ID3D11Texture2D* tex, UINT slice, const vr::VRTextureBounds_t* bounds, bool flipped, uint32_t index)
+{
+	D3D11_TEXTURE2D_DESC texDesc;
+	tex->GetDesc(&texDesc);
+
+	// One slice, one mip, read with the plan's format (a typeless source needs an explicit one, or CreateShaderResourceView fails
+	// with E_INVALIDARG). A one-slice array view also works on a plain 2D texture, so the shader has one declaration.
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+	srvDesc.Format = plan.view;
+	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+	srvDesc.Texture2DArray.MostDetailedMip = 0;
+	srvDesc.Texture2DArray.MipLevels = 1;
+	srvDesc.Texture2DArray.FirstArraySlice = slice;
+	srvDesc.Texture2DArray.ArraySize = 1;
+	ID3D11ShaderResourceView* view = nullptr;
+	OOVR_FAILED_DX_ABORT(device->CreateShaderResourceView(tex, &srvDesc, &view));
+
+	// The game's immediate context: save what the draw changes and put it back, so the game finds its state as it left it
+	ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+	ID3D11DepthStencilView* oldDsv = nullptr;
+	context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, &oldDsv);
+	ID3D11BlendState* oldBlend = nullptr;
+	float oldBlendFactor[4];
+	UINT oldSampleMask = 0;
+	context->OMGetBlendState(&oldBlend, oldBlendFactor, &oldSampleMask);
+	ID3D11DepthStencilState* oldDepth = nullptr;
+	UINT oldStencilRef = 0;
+	context->OMGetDepthStencilState(&oldDepth, &oldStencilRef);
+	ID3D11RasterizerState* oldRaster = nullptr;
+	context->RSGetState(&oldRaster);
+	D3D11_VIEWPORT oldViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+	UINT numViewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	context->RSGetViewports(&numViewports, oldViewports);
+	D3D11_RECT oldScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+	UINT numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	context->RSGetScissorRects(&numScissors, oldScissors);
+	ID3D11InputLayout* oldLayout = nullptr;
+	context->IAGetInputLayout(&oldLayout);
+	D3D11_PRIMITIVE_TOPOLOGY oldTopology;
+	context->IAGetPrimitiveTopology(&oldTopology);
+	ID3D11VertexShader* oldVs = nullptr;
+	context->VSGetShader(&oldVs, nullptr, nullptr);
+	ID3D11HullShader* oldHs = nullptr;
+	context->HSGetShader(&oldHs, nullptr, nullptr);
+	ID3D11DomainShader* oldDs = nullptr;
+	context->DSGetShader(&oldDs, nullptr, nullptr);
+	ID3D11GeometryShader* oldGs = nullptr;
+	context->GSGetShader(&oldGs, nullptr, nullptr);
+	ID3D11PixelShader* oldPs = nullptr;
+	context->PSGetShader(&oldPs, nullptr, nullptr);
+	ID3D11ShaderResourceView* oldSrv = nullptr;
+	context->PSGetShaderResources(0, 1, &oldSrv);
+	ID3D11SamplerState* oldSampler = nullptr;
+	context->PSGetSamplers(0, 1, &oldSampler);
+
+	// The render target first: it unbinds the game's (the source may still be bound as one, which would null its view below)
+	context->OMSetRenderTargets(1, &swapchain_rtvs[index], nullptr);
+	context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+	context->OMSetDepthStencilState(nullptr, 0);
+	context->RSSetState(nullptr);
+
+	// The quad covers the whole source texture (the viewport is sized to it); shift it so the bounds land on the swapchain.
+	// vs_fs samples v = 1 - screen y (its top row samples vMin of flipped bounds), vs_fs_noflip v = screen y.
+	float uMin = bounds ? bounds->uMin : 0.0f;
+	float vMin = bounds ? bounds->vMin : 0.0f;
+	D3D11_VIEWPORT viewport = {};
+	viewport.Width = static_cast<float>(texDesc.Width);
+	viewport.Height = static_cast<float>(texDesc.Height);
+	viewport.MaxDepth = 1.0f;
+	viewport.TopLeftX = -uMin * viewport.Width;
+	viewport.TopLeftY = flipped ? -(1.0f - vMin) * viewport.Height : -vMin * viewport.Height;
+	context->RSSetViewports(1, &viewport);
+	D3D11_RECT rect = { 0, 0, static_cast<LONG>(createInfo.width), static_cast<LONG>(createInfo.height) };
+	context->RSSetScissorRects(1, &rect);
+
+	float clear_colour[4] = { 0.f, 0.f, 0.f, 0.f };
+	context->ClearRenderTargetView(swapchain_rtvs[index], clear_colour);
+
+	context->IASetInputLayout(nullptr);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+	context->VSSetShader(flipped ? fs_vshader : fs_vshader_noflip, nullptr, 0);
+	context->HSSetShader(nullptr, nullptr, 0);
+	context->DSSetShader(nullptr, nullptr, 0);
+	context->GSSetShader(nullptr, nullptr, 0);
+	context->PSSetShader(plan.linearize ? fs_pshader_lin : fs_pshader, nullptr, 0);
+	context->PSSetShaderResources(0, 1, &view);
+	context->PSSetSamplers(0, 1, &quad_sampleState);
+	context->Draw(4, 0);
+
+	// Put the game's state back (its source view and render targets last, in that order)
+	context->PSSetSamplers(0, 1, &oldSampler);
+	context->PSSetShaderResources(0, 1, &oldSrv);
+	context->PSSetShader(oldPs, nullptr, 0);
+	context->GSSetShader(oldGs, nullptr, 0);
+	context->DSSetShader(oldDs, nullptr, 0);
+	context->HSSetShader(oldHs, nullptr, 0);
+	context->VSSetShader(oldVs, nullptr, 0);
+	context->IASetPrimitiveTopology(oldTopology);
+	context->IASetInputLayout(oldLayout);
+	if (numScissors)
+		context->RSSetScissorRects(numScissors, oldScissors);
+	if (numViewports)
+		context->RSSetViewports(numViewports, oldViewports);
+	context->RSSetState(oldRaster);
+	context->OMSetDepthStencilState(oldDepth, oldStencilRef);
+	context->OMSetBlendState(oldBlend, oldBlendFactor, oldSampleMask);
+	context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv);
+
+	// The Get calls added a reference
+	for (IUnknown* obj : std::initializer_list<IUnknown*>{ oldDsv, oldBlend, oldDepth, oldRaster, oldLayout, oldVs, oldHs, oldDs, oldGs, oldPs, oldSrv, oldSampler })
+		if (obj)
+			obj->Release();
+	for (ID3D11RenderTargetView* rtv : oldRtvs)
+		if (rtv)
+			rtv->Release();
+	view->Release();
 }
 
 void DX11Compositor::InvokeCubemap(const vr::Texture_t* textures)
@@ -521,6 +579,14 @@ bool DX11Compositor::GetFormatInfo(DXGI_FORMAT format, DX11Compositor::DxgiForma
 		// Some larger linear-only types
 		DEF_FMT_NOSRGB(DXGI_FORMAT_R16G16B16A16, 64, 16, 4)
 		DEF_FMT_NOSRGB(DXGI_FORMAT_R10G10B10A2, 32, 10, 4)
+
+		// Float types, linear only. A runtime may list only R16G16B16A16_FLOAT of these (VDXR does): PlanDxBlit then
+		// converts the others with a draw.
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		DEF_FMT_BASE(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, 64, 16, 4)
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		DEF_FMT_BASE(DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, 128, 32, 4)
+		DEF_FMT_UNORM(DXGI_FORMAT_R11G11B10_FLOAT, 32, 11, 3)
 
 		// A jumble of other weird types
 		DEF_FMT_UNORM(DXGI_FORMAT_B5G6R5_UNORM, 16, 5, 3)

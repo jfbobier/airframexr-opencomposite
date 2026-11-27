@@ -46,6 +46,10 @@ protected:
 	// invalid in OpenXR (XR_ERROR_SWAPCHAIN_RECT_INVALID), so such compositors always flip in the copy.
 	virtual bool CanInvertInCopy() { return false; }
 
+	// True if the runtime lists this format in xrEnumerateSwapchainFormats (also true if the list can't be read,
+	// so xrCreateSwapchain decides as before).
+	static bool RuntimeOffersFormat(int64_t format);
+
 	virtual void CopyToSwapchain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, std::optional<XruEye> eye, vr::EVRSubmitFlags submitFlags) = 0;
 
 	XrSwapchain chain = XR_NULL_HANDLE;
