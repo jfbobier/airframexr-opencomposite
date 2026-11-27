@@ -53,6 +53,25 @@ if (MSVC)
 		/wd4267 # size_t to uint32_t
 	)
 	set(ERROR_ON_WARNING_FLAG /WX)
+
+	# AirFrameXR: the fastest Release code that still runs on any x86 PC, as the AirFrameXR host's release build (fat LTO, no target CPU).
+	# On top of CMake's /O2 /Ob2: whole-program optimisation (/GL at compile, /LTCG at link, for every target here including the OpenXR
+	# loader), /Ob3 (inline more than /Ob2), /Gw (one copy of global data, so the linker can drop unused data), /OPT:REF /OPT:ICF (drop and
+	# fold unused functions). Not used: /arch:AVX2 (would crash games on CPUs without AVX2; nothing here is vector code), /fp:fast (changes
+	# the float results of the pose maths), /GS- (removes the buffer-overrun checks of a DLL that runs inside games). The runtime shaders
+	# are compiled with D3DCOMPILE_OPTIMIZATION_LEVEL3 already.
+	foreach (lang C CXX)
+		string(REPLACE "/Ob2" "/Ob3" CMAKE_${lang}_FLAGS_RELEASE "${CMAKE_${lang}_FLAGS_RELEASE}") # replaced, not appended: no D9025 under /WX
+		string(APPEND CMAKE_${lang}_FLAGS_RELEASE " /Gw")
+	endforeach ()
+	string(APPEND CMAKE_SHARED_LINKER_FLAGS_RELEASE " /OPT:REF /OPT:ICF")
+	include(CheckIPOSupported)
+	check_ipo_supported(RESULT OC_IPO_SUPPORTED OUTPUT OC_IPO_OUTPUT LANGUAGES C CXX)
+	if (OC_IPO_SUPPORTED)
+		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+	else ()
+		message(WARNING "No whole-program optimisation: ${OC_IPO_OUTPUT}")
+	endif ()
 else ()
 	# For all projects, set the symbol visibility to private on Linux
 	# If we don't then if an application declares a function with the same name as an OpenComposite function
