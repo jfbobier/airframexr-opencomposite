@@ -1,3 +1,40 @@
+# OpenComposite for AirFrameXR
+
+AirFrameXR's fork of [OpenComposite](https://gitlab.com/znixian/OpenOVR) (OpenVR on OpenXR, GPL-3.0-or-later): the layer that runs SteamVR
+(OpenVR) games on an OpenXR runtime without SteamVR. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) bundles it for OpenVR games; it works
+with any OpenXR runtime. An independent fork, not affiliated with the OpenComposite project. Upstream's README follows below.
+
+`main` is upstream's `openxr` branch at `cff07db` plus:
+
+- **Upstream merge requests not merged there yet:** !185 (initialization order), !186 (dpad bindings in every action set, double-click counted
+  once), !188 (`<chrono>`), !189 (OpenVR 2.12 / 2.15 interfaces, `IVRNotifications_002`), !190 (Half-Life: Alyx), !191 (measured frame timing
+  for games that scale their resolution), !192 (D3D11 flipped, typeless and double-wide textures), and !114 rewritten as a bounded memset (F1 23).
+- **D3D11 and D3D12 textures:** float formats (`R16G16B16A16_FLOAT`, `R11G11B10_FLOAT`, `R32G32B32A32_FLOAT`) and gamma-encoded textures without
+  an sRGB format no longer abort; when the runtime has no swapchain format for them, a draw converts. D3D12: flipped bounds (they gave a negative
+  image rectangle), resource barriers around the copy, a region copy, fence fixes. D3D11: the game's pipeline state is restored after a draw;
+  MSAA and array-slice fixes.
+- **Background OpenVR clients on Windows**, and a second `VR_Init` in a process sharing the running session instead of aborting (ARK and ADE).
+- **`IVRSystem::GetOutputDevice`** answers the D3D adapter, so a game creates its device on the GPU the runtime uses.
+- **MSVC Release flags:** whole-program optimisation, `/Ob3`, `/Gw`, `/OPT:REF /OPT:ICF` (no CPU-specific instructions).
+
+**Tested** on Windows with an RTX 5090, AirFrameXR's runtime and an Apple Vision Pro: Moss and ARK and ADE played; Moss: Book II and Pistol Whip
+ran through it and streamed at about 100 fps. **Not tested:** the float-format and D3D12 paths (no game at hand uses them), F1 23.
+
+**Binaries:** the [Releases](https://github.com/jfbobier/airframexr-opencomposite/releases) page. Put `vrclient.dll` and `vrclient_x64.dll` in
+`<folder>\bin\` and point the OpenVR runtime path (`%LOCALAPPDATA%\openvr\openvrpaths.vrpath`) at `<folder>`.
+
+**Build** (Windows, Visual Studio 2022, CMake, Python 3): `git submodule update --init libs/openxr-sdk libs/glm`, upstream's Vulkan mini SDK
+(`https://znix.xyz/random/vulkan-1.1.85.0-minisdk.7z`) unpacked into `libs/`, then
+
+```
+cmake -S . -B build64 -G "Visual Studio 17 2022" -A x64 -DERROR_ON_WARNING=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build build64 --config Release --target OCOVR
+```
+
+and `-A Win32` for `vrclient.dll`. Upstream's C# RuntimeSwitcher needs the .NET Framework 4.8 developer pack; it is not needed.
+
+---
+
 # OpenComposite (OpenXR) - Play SteamVR games without SteamVR!
 [![Discord](https://img.shields.io/discord/499733750209314816.svg?style=for-the-badge&logo=discord&label=discord)](https://discord.gg/zYA6Tzs)
 [![AppVeyor](https://img.shields.io/appveyor/ci/ZNix/openovr.svg?style=for-the-badge&logo=appveyor)](https://ci.appveyor.com/project/ZNix/openovr)
