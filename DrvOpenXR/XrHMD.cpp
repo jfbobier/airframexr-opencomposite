@@ -154,11 +154,11 @@ vr::HmdMatrix34_t XrHMD::GetEyeToHeadTransform(vr::EVREye eEye)
 
 bool XrHMD::GetTimeSinceLastVsync(float* pfSecondsSinceLastVsync, uint64_t* pulFrameCounter)
 {
-	// TODO: Use frame time statistics to give proper data
-	OOVR_LOG_ONCE("Warning: static value returned");
+	// The wait return timestamp is not a physical scan-out timestamp.
 	if (pfSecondsSinceLastVsync)
-		*pfSecondsSinceLastVsync = 0.011f;
-
+		*pfSecondsSinceLastVsync = 0;
+	if (pulFrameCounter)
+		*pulFrameCounter = 0;
 	return false;
 }
 
@@ -329,8 +329,14 @@ float XrHMD::GetFloatTrackedDeviceProperty(vr::ETrackedDeviceProperty prop, vr::
 	TRY_PROFILE_PROP(float);
 
 	switch (prop) {
-	case vr::Prop_DisplayFrequency_Float:
-		return 90.0; // TODO use the real value
+	case vr::Prop_DisplayFrequency_Float: {
+		auto lock = xr_session.lock_shared();
+		float hz = 0;
+		if (xr_ext && xr_ext->getRefreshRate && xr_session.get() &&
+		    XR_FAILED(xr_ext->getRefreshRate(xr_session.get(), &hz)))
+			hz = 0;
+		return xr_gbl ? xr_gbl->clock.RefreshRate(hz) : FrameClock{}.RefreshRate(hz);
+	}
 	case vr::Prop_LensCenterLeftU_Float:
 	case vr::Prop_LensCenterLeftV_Float:
 	case vr::Prop_LensCenterRightU_Float:

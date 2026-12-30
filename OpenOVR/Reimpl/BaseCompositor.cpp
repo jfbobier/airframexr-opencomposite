@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include <numbers>
+#include "generated/interfaces/IVRCompositor_029.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #define BASE_IMPL
 
 #include "Misc/Config.h"
@@ -76,7 +80,21 @@ ovr_enum_t BaseCompositor::WaitGetPoses(TrackedDevicePose_t* renderPoseArray, ui
 
 	BackendManager::Instance().WaitForTrackingData();
 
-	return GetLastPoses(renderPoseArray, renderPoseArrayCount, gamePoseArray, gamePoseArrayCount);
+	const auto result = GetLastPoses(renderPoseArray, renderPoseArrayCount, gamePoseArray, gamePoseArrayCount);
+	if (result == VRCompositorError_None) {
+		const auto renderCount = renderPoseArray ? renderPoseArrayCount : 0;
+		const auto gameCount = gamePoseArray ? gamePoseArrayCount : 0;
+		std::lock_guard lock(poseMutex);
+		if (++lastPrediction == 0)
+			++lastPrediction;
+		auto& sample = poseHistory[lastPrediction % poseHistory.size()];
+		sample.id = lastPrediction;
+		sample.time = std::chrono::steady_clock::now();
+		sample.count = (std::min)(vr::k_unMaxTrackedDeviceCount, (std::max)(renderCount, gameCount));
+		for (uint32_t i = 0; i < sample.count; ++i)
+			sample.poses[i] = i < renderCount ? renderPoseArray[i] : gamePoseArray[i];
+	}
+	return result;
 }
 
 void BaseCompositor::GetSinglePoseRendering(ETrackingUniverseOrigin origin, TrackedDeviceIndex_t unDeviceIndex, TrackedDevicePose_t* pOutputPose)
@@ -332,7 +350,9 @@ uint32_t BaseCompositor::GetFrameTimings(OOVR_Compositor_FrameTiming* pTiming, u
 	// This is a request to fill out an array of timing data. However only an arbitrary number
 	// of records are available with number being filled returned. In the case of only one record
 	// being available we can just send the most recent timing data and return 1.
-	bool populated = BackendManager::Instance().GetFrameTiming(pTiming, 1);
+	if (!pTiming || !nFrames)
+		return 0;
+	bool populated = BackendManager::Instance().GetFrameTiming(pTiming, 0);
 	return populated ? 1 : 0;
 }
 
@@ -348,12 +368,25 @@ uint32_t BaseCompositor::GetFrameTimings(vr::Compositor_FrameTiming* pTiming, ui
 
 float BaseCompositor::GetFrameTimeRemaining()
 {
-	STUBBED();
+	auto lock = xr_session.lock_shared();
+	return xr_gbl ? xr_gbl->clock.Remaining(FrameClock::Clock::now()) : 0.f;
 }
 
 void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
 {
-	STUBBED();
+	if (!pStats || !nStatsSizeInBytes)
+		return;
+	vr::IVRCompositor_029::Compositor_CumulativeStats stats{};
+#ifdef _WIN32
+	stats.m_nPid = GetCurrentProcessId();
+#else
+	stats.m_nPid = getpid();
+#endif
+	// Application submissions are the closest observable proxy for presents.
+	// OpenXR does not expose the compositor's scan-out or reprojection counts.
+	stats.m_nNumFramePresents = projectionSubmissions.load();
+	stats.m_nNumFrameSubmits = stats.m_nNumFramePresents;
+	memcpy(pStats, &stats, (std::min)(sizeof(stats), static_cast<size_t>(nStatsSizeInBytes)));
 }
 
 void BaseCompositor::FadeToColor(float fSeconds, float fRed, float fGreen, float fBlue, float fAlpha, bool bBackground)
@@ -555,12 +588,14 @@ ovr_enum_t BaseCompositor::SubmitExplicitTimingData()
 
 bool BaseCompositor::IsMotionSmoothingSupported()
 {
-	STUBBED();
+	// Core OpenXR exposes no SteamVR motion smoothing state.
+	return false;
 }
 
 bool BaseCompositor::IsMotionSmoothingEnabled()
 {
-	STUBBED();
+	// Core OpenXR exposes no SteamVR motion smoothing state.
+	return false;
 }
 
 bool BaseCompositor::IsCurrentSceneFocusAppLoading()
@@ -588,17 +623,26 @@ bool BaseCompositor::GetCompositorBenchmarkResults(Compositor_BenchmarkResults* 
 
 ovr_enum_t BaseCompositor::GetLastPosePredictionIDs(uint32_t* pRenderPosePredictionID, uint32_t* pGamePosePredictionID)
 {
-	OOVR_SOFT_ABORT("Pose prediction IDs hardcoded at 0");
+	std::lock_guard lock(poseMutex);
 	if (pRenderPosePredictionID)
-		*pRenderPosePredictionID = 0;
+		*pRenderPosePredictionID = lastPrediction;
 	if (pGamePosePredictionID)
-		*pGamePosePredictionID = 0;
-	return VRCompositorError_None;
+		*pGamePosePredictionID = lastPrediction;
+	return lastPrediction ? VRCompositorError_None : VRCompositorError_RequestFailed;
 }
 
 ovr_enum_t BaseCompositor::GetPosesForFrame(uint32_t unPosePredictionID, TrackedDevicePose_t* pPoseArray, uint32_t unPoseArrayCount)
 {
-	STUBBED();
+	if (!pPoseArray || !unPosePredictionID || unPoseArrayCount > vr::k_unMaxTrackedDeviceCount)
+		return VRCompositorError_RequestFailed;
+	std::lock_guard lock(poseMutex);
+	const auto& sample = poseHistory[unPosePredictionID % poseHistory.size()];
+	if (sample.id != unPosePredictionID || std::chrono::steady_clock::now() - sample.time > std::chrono::milliseconds(100))
+		return VRCompositorError_RequestFailed;
+	const auto count = (std::min)(sample.count, unPoseArrayCount);
+	std::copy_n(sample.poses.begin(), count, pPoseArray);
+	std::fill(pPoseArray + count, pPoseArray + unPoseArrayCount, vr::TrackedDevicePose_t{});
+	return VRCompositorError_None;
 }
 
 ovr_enum_t BaseCompositor::GetSubmitTexture(Texture_t* pOutTexture, bool* pNeedsFlush, OOVR_EVRCompositorTextureUsage eUsage,

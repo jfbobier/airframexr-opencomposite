@@ -234,6 +234,13 @@ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
 	if (availableExtensions.contains(XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME))
 		extensions.push_back(XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME);
 
+	if (availableExtensions.count("XR_FB_display_refresh_rate"))
+		extensions.push_back("XR_FB_display_refresh_rate");
+#ifdef _WIN32
+	if (availableExtensions.count("XR_KHR_win32_convert_performance_counter_time"))
+		extensions.push_back("XR_KHR_win32_convert_performance_counter_time");
+#endif
+
 	const char* const layers[] = {
 #ifdef XR_VALIDATION_LAYER_PATH
 		"XR_APILAYER_LUNARG_core_validation",

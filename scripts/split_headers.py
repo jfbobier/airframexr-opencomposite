@@ -335,3 +335,14 @@ for version in driver_versions[::-1]:
 
 # link custom interfaces
 #os.symlink(input_dir / "custom_interfaces", output_dir / "custom_interfaces")
+
+# Generate the symbolic names from the same OpenVR header used by the
+# bridge. Keep the first spelling of aliases that share a numeric value.
+types = (output_dir / "interfaces" / "vrtypes.h").read_text(encoding="utf-8")
+events = types.split("enum EVREventType", 1)[1].split("};", 1)[0]
+seen = set()
+with (output_dir / "interfaces" / "event_names.inc").open("w", newline="\n") as names:
+    for name, number in re.findall(r"^\s*(VREvent_\w+)\s*=\s*(\d+)\b", events, re.MULTILINE):
+        if number not in seen:
+            names.write(f'case vr::{name}: return "{name}";\n')
+            seen.add(number)

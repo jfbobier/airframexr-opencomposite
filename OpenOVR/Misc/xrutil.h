@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrameClock.h"
 #include "generated/interfaces/vrtypes.h"
 #include <array>
 #include <mutex>
@@ -49,6 +50,7 @@ typedef glm::vec3 MfVector3f;
 class XrSessionGlobals {
 public:
 	XrSessionGlobals();
+	FrameClock clock;
 
 	XrSpace floorSpace;
 	XrSpace seatedSpace;

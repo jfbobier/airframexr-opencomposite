@@ -426,7 +426,9 @@ void XrBackend::WaitForTrackingData()
 		auto lock = xr_session.lock_shared();
 		auto waitCall = std::chrono::steady_clock::now();
 		OOVR_FAILED_XR_ABORT(xrWaitFrame(xr_session.get(), &waitInfo, &state));
-		RecordFrameTiming(waitCall, std::chrono::steady_clock::now(), state.predictedDisplayPeriod);
+		const auto returned = FrameClock::Clock::now();
+		RecordFrameTiming(waitCall, returned, state.predictedDisplayPeriod);
+		xr_gbl->clock.OnWait(returned, state.predictedDisplayPeriod);
 		xr_gbl->nextPredictedFrameTime = state.predictedDisplayTime;
 
 		// FIXME loop until this returns true?
@@ -581,7 +583,12 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
 	info.layers = headers;
 	info.layerCount = layer_count;
 
-	OOVR_FAILED_XR_SOFT_ABORT(xrEndFrame(xr_session.get(), &info));
+	const auto endResult = xrEndFrame(xr_session.get(), &info);
+	OOVR_FAILED_XR_SOFT_ABORT(endResult);
+	if (XR_SUCCEEDED(endResult) && app_layer) {
+		if (auto* compositor = GetUnsafeBaseCompositor())
+			compositor->RecordProjectionSubmission();
+	}
 
 	BaseSystem* sys = GetUnsafeBaseSystem();
 	if (sys) {
@@ -610,6 +617,7 @@ IBackend::openvr_enum_t XrBackend::SetSkyboxOverride(const vr::Texture_t* pTextu
 		XrFrameState state{ XR_TYPE_FRAME_STATE };
 
 		OOVR_FAILED_XR_ABORT(xrWaitFrame(xr_session.get(), &waitInfo, &state));
+		xr_gbl->clock.OnWait(FrameClock::Clock::now(), state.predictedDisplayPeriod);
 		xr_gbl->nextPredictedFrameTime = state.predictedDisplayTime;
 
 		// This submits a frame when a skybox override is set. This is designed around rFactor2 where the skybox is used as
@@ -735,7 +743,10 @@ bool XrBackend::GetFrameTiming(OOVR_Compositor_FrameTiming* pTiming, uint32_t un
 		pTiming->m_flCompositorIdleCpuMs = measuredIntervalMs > 0.0f ? measuredWaitMs : 0.1f;
 
 		/** Miscellaneous measured intervals. */
-		pTiming->m_flClientFrameIntervalMs = measuredIntervalMs > 0.0f ? measuredIntervalMs : 11.1f; // time between calls to WaitGetPoses
+		// Before two waits have completed, prefer the runtime's period.
+		pTiming->m_flClientFrameIntervalMs = measuredIntervalMs > 0.0f ? measuredIntervalMs : displayPeriodMs;
+		if (pTiming->m_flClientFrameIntervalMs <= 0.0f)
+			pTiming->m_flClientFrameIntervalMs = 1000.f / GetPrimaryHMD()->GetFloatTrackedDeviceProperty(vr::Prop_DisplayFrequency_Float, nullptr);
 		pTiming->m_flPresentCallCpuMs = 0.0f; // time blocked on call to present (usually 0.0, but can go long)
 		pTiming->m_flWaitForPresentCpuMs = 0.0f; // time spent spin-waiting for frame index to change (not near-zero indicates wait object failure)
 		pTiming->m_flSubmitFrameMs = 0.0f; // time spent in IVRCompositor::Submit (not near-zero indicates driver issue)

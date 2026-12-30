@@ -587,6 +587,7 @@ file(GLOB stub-deps CONFIGURE_DEPENDS LIST_DIRECTORIES false ${CMAKE_SOURCE_DIR}
 # Command for running header splitting script
 add_custom_command(
 	OUTPUT ${GENERATED_DIR}/interfaces/vrtypes.h
+	BYPRODUCTS ${GENERATED_DIR}/interfaces/event_names.inc
 	COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/split_headers.py ${CMAKE_SOURCE_DIR}/OpenVRHeaders ${GENERATED_DIR}
 	DEPENDS ${CMAKE_SOURCE_DIR}/scripts/split_headers.py ${openvr-headers}
 	COMMENT "Splitting headers..."

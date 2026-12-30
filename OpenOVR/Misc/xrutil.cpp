@@ -44,6 +44,15 @@ XrExt::XrExt(XrGraphicsApiSupportedFlags apis, const std::vector<const char*>& e
 #define XR_BIND(name, function) OOVR_FAILED_XR_ABORT(xrGetInstanceProcAddr(xr_instance, #name, (PFN_xrVoidFunction*)&this->function))
 #define XR_BIND_OPT(name, function) xrGetInstanceProcAddr(xr_instance, #name, (PFN_xrVoidFunction*)&this->function)
 
+	for (const char* ext : extensions) {
+		if (strcmp(ext, "XR_FB_display_refresh_rate") == 0)
+			XR_BIND_OPT(xrGetDisplayRefreshRateFB, getRefreshRate);
+#ifdef _WIN32
+		if (strcmp(ext, "XR_KHR_win32_convert_performance_counter_time") == 0)
+			XR_BIND_OPT(xrConvertWin32PerformanceCounterToTimeKHR, convertCounter);
+#endif
+	}
+
 	if (hasVisMask)
 		XR_BIND_OPT(xrGetVisibilityMaskKHR, pfnXrGetVisibilityMaskKHR);
 

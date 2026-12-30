@@ -695,7 +695,10 @@ bool BaseSystem::PollNextEventWithPose(ETrackingUniverseOrigin eOrigin, VREvent_
 
 const char* BaseSystem::GetEventTypeNameFromEnum(EVREventType eType)
 {
-	STUBBED();
+	switch (eType) {
+#include "generated/interfaces/event_names.inc"
+	default: return "VREvent_Unknown";
+	}
 }
 
 HiddenAreaMesh_t BaseSystem::GetHiddenAreaMesh(EVREye eEye, EHiddenAreaMeshType type)

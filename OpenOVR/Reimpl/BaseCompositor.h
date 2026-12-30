@@ -1,4 +1,9 @@
 #pragma once
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+
 #include "../BaseCommon.h" // TODO don't import from OCOVR, and remove the "../"
 #include "generated/interfaces/IVRCompositor_022.h"
 
@@ -113,6 +118,18 @@ struct OOVR_Compositor_StageRenderSettings {
 
 class BaseCompositor {
 private:
+	// Cache the poses actually returned by WaitGetPoses. OpenVR uses the
+	// same prediction ID for both arrays when no extra prediction is made.
+	struct PoseSample {
+		std::chrono::steady_clock::time_point time{};
+		uint32_t id = 0;
+		uint32_t count = 0;
+		std::array<vr::TrackedDevicePose_t, vr::k_unMaxTrackedDeviceCount> poses{};
+	};
+	std::mutex poseMutex;
+	std::array<PoseSample, 16> poseHistory{};
+	uint32_t lastPrediction = 0;
+	std::atomic<uint32_t> projectionSubmissions{ 0 };
 	bool leftEyeSubmitted = false, rightEyeSubmitted = false;
 
 	vr::HmdColor_t fadeColour = { 0, 0, 0, 0 };
@@ -220,6 +237,7 @@ public:
 	/** Returns the time in seconds left in the current (as identified by FrameTiming's frameIndex) frame.
 	 * Due to "running start", this value may roll over to the next frame before ever reaching 0.0. */
 	float GetFrameTimeRemaining();
+	void RecordProjectionSubmission() { ++projectionSubmissions; }
 
 	/** Fills out stats accumulated for the last connected application.  Pass in sizeof( Compositor_CumulativeStats ) as second parameter. */
 	void GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes);

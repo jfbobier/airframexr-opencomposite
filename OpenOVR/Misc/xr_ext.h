@@ -65,6 +65,14 @@ class XrExt {
 public:
 	XrExt(XrGraphicsApiSupportedFlags apis, const std::vector<const char*>& extensions);
 
+	// The bundled OpenXR headers predate XR_FB_display_refresh_rate.
+	using GetRefreshRate = XrResult(XRAPI_PTR*)(XrSession, float*);
+	GetRefreshRate getRefreshRate = nullptr;
+#ifdef _WIN32
+	using ConvertCounter = XrResult(XRAPI_PTR*)(XrInstance, const LARGE_INTEGER*, XrTime*);
+	ConvertCounter convertCounter = nullptr;
+#endif
+
 	bool G2Controller_Available() { return supportsG2Controller; }
 	bool xrGetVisibilityMaskKHR_Available() { return pfnXrGetVisibilityMaskKHR != nullptr; }
 	bool xrMndxXdevSpace_Available() { return pfnxrCreateXDevSpaceMNDX != nullptr; }
