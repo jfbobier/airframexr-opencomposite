@@ -1,0 +1,17 @@
+{
+  "controller_type": "oculus_touch",
+  "bindings": {
+    "/actions/main": {
+      "haptics": [
+        {
+          "path": "/user/hand/left/output/haptic",
+          "output": "/actions/main/out/rumble"
+        },
+        {
+          "path": "/user/hand/right/output/haptic",
+          "output": "/actions/main/out/rumble"
+        }
+      ]
+    }
+  }
+}
