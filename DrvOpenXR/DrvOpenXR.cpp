@@ -14,6 +14,11 @@
 #include "generated/static_bases.gen.h"
 #include "json/json.h"
 
+#ifdef _WIN32
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi.lib")
+#endif
+
 #include <chrono>
 #include <memory>
 #include <set>
