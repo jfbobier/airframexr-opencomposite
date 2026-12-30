@@ -69,6 +69,15 @@ static bool parse_bool(string orig, string name, int line)
 	ABORT(err);
 }
 
+static InitialFrameMode parse_InitialFrameMode(string orig, string name, int line)
+{
+	if (str_tolower(orig) == "auto") {
+		OOVR_LOGF("Setting config param %s to auto", name.c_str());
+		return InitialFrameMode::Auto;
+	}
+	return parse_bool(orig, name, line) ? InitialFrameMode::Enabled : InitialFrameMode::Disabled;
+}
+
 static HmdColor_t parse_HmdColor_t(string orig, string name, int line)
 {
 	string val = str_tolower(orig);
@@ -147,6 +156,7 @@ int Config::ini_handler(void* user, const char* pSection,
 		CFGOPT(bool, enableHiddenMeshFix);
 		CFGOPT(bool, invertUsingShaders);
 		CFGOPT(bool, initUsingVulkan);
+		CFGOPT(InitialFrameMode, deferInitialFrame);
 		CFGOPT(float, hiddenMeshVerticalScale);
 		CFGOPT(bool, logAllOpenVRCalls);
 	}

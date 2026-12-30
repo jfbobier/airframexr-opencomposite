@@ -22,6 +22,7 @@
 #include "../OpenOVR/Misc/android_api.h"
 #endif
 
+#include "../OpenOVR/Misc/Config.h"
 // FIXME find a better way to send the OnPostFrame call?
 #include "../OpenOVR/Reimpl/BaseInput.h"
 #include "../OpenOVR/Reimpl/BaseOverlay.h"
@@ -55,6 +56,8 @@ XrBackend::XrBackend(bool useVulkanTmpGfx, bool useD3D11TmpGfx)
 	memset(projectionViews, 0, sizeof(projectionViews));
 
 	// setup temporaryGraphics
+	const auto initialFrameMode = oovr_global_configuration.DeferInitialFrame();
+	deferInitialFrame = initialFrameMode == InitialFrameMode::Enabled;
 
 #if defined(SUPPORT_VK)
 	if (useVulkanTmpGfx) {
@@ -65,6 +68,7 @@ XrBackend::XrBackend(bool useVulkanTmpGfx, bool useD3D11TmpGfx)
 #if defined(SUPPORT_DX) && defined(SUPPORT_DX11)
 	if (!temporaryGraphics && useD3D11TmpGfx) {
 		temporaryGraphics = std::make_unique<TemporaryD3D11>();
+		deferInitialFrame = initialFrameMode != InitialFrameMode::Disabled;
 	}
 #endif
 
@@ -397,6 +401,24 @@ void XrBackend::WaitForTrackingData()
 		return;
 	}
 
+	// Some runtimes allocate presentation resources on the first xrWaitFrame
+	// and keep them after we switch devices. Auto borrows the session event
+	// time for one pose request. Repeated requests need real frame pacing.
+	if (!usingApplicationGraphicsAPI && deferInitialFrame) {
+		const bool automatic = oovr_global_configuration.DeferInitialFrame() == InitialFrameMode::Auto;
+		if (automatic && (deferredRenderingStart || xr_gbl->GetBestTime() <= 1)) {
+			OOVR_LOGF("deferInitialFrame: normal pacing (%s)",
+			    deferredRenderingStart ? "repeated provisional wait" : "no session timestamp");
+			deferInitialFrame = false;
+		} else {
+			if (!deferredRenderingStart)
+				OOVR_LOGF("deferInitialFrame: postponing xrWaitFrame (%s)", automatic ? "auto D3D11" : "forced");
+			deferredRenderingStart = true;
+			xr_gbl->ClearCachedViews();
+			return;
+		}
+	}
+
 	XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
 	XrFrameState state{ XR_TYPE_FRAME_STATE };
 
@@ -456,6 +478,16 @@ void XrBackend::StoreEyeTexture(
     bool isFirstEye)
 {
 	CheckOrInitCompositors(texture);
+
+	// Begin the deferred frame before copying either eye. An overlay may
+	// already have switched sessions and the app may have waited again.
+	if (deferredRenderingStart && usingApplicationGraphicsAPI && deferInitialFrame) {
+		deferredRenderingStart = false;
+		if (!renderingFrame) {
+			OOVR_LOG("deferInitialFrame: starting first frame on application graphics");
+			WaitForTrackingData();
+		}
+	}
 
 	XrCompositionLayerProjectionView& layer = projectionViews[eye];
 	layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;

@@ -1,5 +1,7 @@
 #pragma once
 
+enum class InitialFrameMode { Auto, Enabled, Disabled };
+
 class Config {
 public:
 	Config();
@@ -16,6 +18,7 @@ public:
 	inline bool EnableHiddenMeshFix() const { return enableHiddenMeshFix; }
 	inline bool InvertUsingShaders() const { return invertUsingShaders; }
 	inline bool InitUsingVulkan() const { return initUsingVulkan; }
+	InitialFrameMode DeferInitialFrame() const { return deferInitialFrame; }
 	float HiddenMeshVerticalScale() const { return hiddenMeshVerticalScale; }
 	inline bool LogAllOpenVRCalls() const { return logAllOpenVRCalls; }
 
@@ -36,6 +39,7 @@ private:
 	bool enableHiddenMeshFix = true;
 	bool invertUsingShaders = false;
 	bool initUsingVulkan = false;
+	InitialFrameMode deferInitialFrame = InitialFrameMode::Auto;
 	float hiddenMeshVerticalScale = 1.0f;
 	bool logAllOpenVRCalls = false;
 };

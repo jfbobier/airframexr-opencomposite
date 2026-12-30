@@ -114,6 +114,9 @@ private:
 	// early (pre switch to application graphics instance) OpenXR session?
 	bool deferredRenderingStart = false;
 
+	// Whether to postpone the provisional session's wait until the first real texture.
+	bool deferInitialFrame = false;
+
 	// Keep track of if eye textures have been submitted and if we need to create a projection layer for them
 	bool submittedEyeTextures = false;
 
