@@ -9,6 +9,7 @@
 #include <convert.h>
 
 #include "Drivers/Backend.h"
+#include "../Misc/Config.h"
 #include "generated/static_bases.gen.h"
 #include <algorithm>
 #include <cmath>
@@ -22,11 +23,13 @@
 #include <filesystem>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <locale>
+#include <limits>
 #include <map>
 #include <math.h>
 #include <numbers>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include "Misc/xrmoreutils.h"
@@ -368,6 +371,7 @@ EVRInputError BaseInput::SetActionManifestPath(const char* pchActionManifestPath
 		if (loadedActionsPath == pchActionManifestPath)
 			return vr::VRInputError_None;
 
+		hapticQueue.Clear();
 		OOVR_LOG("Received another manifest! Restarting session to reattach inputs...");
 		for (std::unique_ptr<ActionSet>& as : actionSets.GetItems()) {
 			OOVR_FAILED_XR_ABORT(xrDestroyActionSet(as->xr));
@@ -709,6 +713,7 @@ void BaseInput::LoadEmptyManifestIfRequired()
 
 void BaseInput::BindInputsForSession()
 {
+	hapticQueue.Clear();
 	// This is called from DrvOpenXR::SetupSession. If we requested a session restart ourselves, we're also
 	// going to bind the inputs ourselves anyway, so we don't want to do that twice.
 	// If we didn't request the restart but we also haven't even loaded actions yet, there's nothing to bind yet.
@@ -718,6 +723,8 @@ void BaseInput::BindInputsForSession()
 	// Since the session has changed, any actionspaces we previously created are now invalid
 	for (const std::unique_ptr<Action>& action : actions.GetItems()) {
 		action->actionSpaces.clear();
+		action->sourceNames.clear();
+		action->nextSourcesUpdate = 0;
 	}
 
 	// Same goes for the actionspaces of the legacy controller pose actions, this time create
@@ -997,15 +1004,16 @@ void BaseInput::LoadBindingsSet(const InteractionProfile& profile, const std::st
 
 			std::string actionName = lowerStr(item["output"].asString());
 			Action* action = actions.LookupItem(actionName);
-			if (action == nullptr)
-				OOVR_ABORTF("Missing haptic action '%s' in bindings file '%s'", actionName.c_str(), bindingsPath.c_str());
-
-			if (!profile.IsInputPathValid(pathStr)) {
-				OOVR_ABORTF("Built invalid input path %s from pose action %s", pathStr.c_str(), actionName.c_str());
+			// A fallback binding file may describe an output unavailable
+			// on this controller. Keep the rest of the profile usable.
+			if (!action || action->type != ActionType::Vibration || !action->xr ||
+			    !pathStr.ends_with("/output/haptic") || !profile.IsInputPathValid(pathStr)) {
+				OOVR_LOGF("Skipping unsupported haptic binding %s for %s", pathStr.c_str(), actionName.c_str());
+				continue;
 			}
-
 			XrPath path;
-			OOVR_FAILED_XR_ABORT(xrStringToPath(xr_instance, pathStr.c_str(), &path));
+			if (XR_FAILED(xrStringToPath(xr_instance, pathStr.c_str(), &path)))
+				continue;
 			bindings.push_back(XrActionSuggestedBinding{ action->xr, path });
 		}
 	}
@@ -1259,8 +1267,19 @@ EVRInputError BaseInput::GetActionHandle(const char* pchActionName, VRActionHand
 	return vr::VRInputError_None;
 }
 
+const BaseInput::InputValueHandle* BaseInput::FindSource(VRInputValueHandle_t handle) const
+{
+	for (const auto& entry : inputHandleRegistry) {
+		if (reinterpret_cast<uintptr_t>(entry.second.get()) == handle)
+			return entry.second.get();
+	}
+	return nullptr;
+}
+
 EVRInputError BaseInput::GetInputSourceHandle(const char* pchInputSourcePath, VRInputValueHandle_t* pHandle)
 {
+	if (!pchInputSourcePath || !pHandle)
+		return VRInputError_InvalidParam;
 	// Get the existing InputValueHandle if it already exists, or make a new one otherwise. Applications can
 	// get whatever handles they want, regardless of whether the runtime associates any special meaning with it.
 
@@ -1275,16 +1294,15 @@ EVRInputError BaseInput::GetInputSourceHandle(const char* pchInputSourcePath, VR
 	InputValueHandle* ptr = handle.get();
 	handle->path = pchInputSourcePath;
 
-	// Yes, this will let through something like/user/hand/leftblah but it's probably not an issue
-	static std::string leftHand = "/user/hand/left";
-	static std::string rightHand = "/user/hand/right";
-	if (strncmp(pchInputSourcePath, leftHand.c_str(), leftHand.size()) == 0) {
+	const auto matches = [&](const std::string& hand) {
+		return handle->path == hand || handle->path.starts_with(hand + "/");
+	};
+	if (matches("/user/hand/left")) {
 		handle->type = InputSource::HAND_LEFT;
-		handle->devicePathString = leftHand;
-	}
-	if (strncmp(pchInputSourcePath, rightHand.c_str(), rightHand.size()) == 0) {
+		handle->devicePathString = "/user/hand/left";
+	} else if (matches("/user/hand/right")) {
 		handle->type = InputSource::HAND_RIGHT;
-		handle->devicePathString = rightHand;
+		handle->devicePathString = "/user/hand/right";
 	}
 
 	if (!handle->devicePathString.empty()) {
@@ -1297,6 +1315,25 @@ EVRInputError BaseInput::GetInputSourceHandle(const char* pchInputSourcePath, VR
 	inputHandleRegistry[pchInputSourcePath] = std::move(handle);
 	*(uint64_t*)pHandle = (uint64_t)ptr;
 	return VRInputError_None;
+}
+
+// OpenXR timestamps have a runtime-specific epoch. Convert one sample
+// per sync, so all actions from the same poll use the same reference.
+static XrTime InputSampleTime()
+{
+#ifdef _WIN32
+	LARGE_INTEGER counter{};
+	XrTime now = 0;
+	if (xr_ext && xr_ext->convertCounter && QueryPerformanceCounter(&counter) &&
+	    XR_SUCCEEDED(xr_ext->convertCounter(xr_instance, &counter, &now)))
+		return now;
+#endif
+	return 0;
+}
+
+static float ActionTimeOffset(XrTime changed, XrTime reference)
+{
+	return changed > 0 && reference > changed ? static_cast<float>((changed - reference) * 1e-9) : 0.f;
 }
 
 EVRInputError BaseInput::UpdateActionState(VR_ARRAY_COUNT(unSetCount) VRActiveActionSet_t* pSets,
@@ -1319,6 +1356,7 @@ EVRInputError BaseInput::UpdateActionState(VR_ARRAY_COUNT(unSetCount) VRActiveAc
 		}
 	}
 
+	PumpHaptics();
 	std::vector<XrActiveActionSet> aas(unSetCount + 1);
 
 	for (uint32_t i = 0; i < unSetCount; i++) {
@@ -1343,6 +1381,7 @@ EVRInputError BaseInput::UpdateActionState(VR_ARRAY_COUNT(unSetCount) VRActiveAc
 	syncInfo.activeActionSets = aas.data();
 	syncInfo.countActiveActionSets = aas.size();
 	OOVR_FAILED_XR_ABORT(xrSyncActions(xr_session.get(), &syncInfo));
+	inputSampleTime = InputSampleTime();
 	syncSerial++;
 
 	for (size_t i = 0; i < allSubactionPaths.size(); i++) {
@@ -1359,6 +1398,7 @@ EVRInputError BaseInput::UpdateActionState(VR_ARRAY_COUNT(unSetCount) VRActiveAc
 
 void BaseInput::InternalUpdate()
 {
+	PumpHaptics();
 	// Always increment this once per frame, and only once per frame
 	syncSerialDigital++;
 
@@ -1575,18 +1615,11 @@ XrResult BaseInput::getBooleanOrDpadData(const InteractionProfile* profile, Acti
 				dpad_info.lastState = currentState;
 
 				if (currentState && dpad_info.triggerHapticOnClick) {
-					for (auto& otherAction : actions.GetItems()) {
-						if (!otherAction->haptic || otherAction->xr == XR_NULL_HANDLE)
-							continue;
-						XrHapticActionInfo hapticInfo = { XR_TYPE_HAPTIC_ACTION_INFO };
-						hapticInfo.action = otherAction->xr;
-						hapticInfo.subactionPath = getInfo->subactionPath;
-						XrHapticVibration vibration = { XR_TYPE_HAPTIC_VIBRATION };
-						vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
-						vibration.duration = XR_MIN_HAPTIC_DURATION;
-						vibration.amplitude = 0.25f;
-						OOVR_FAILED_XR_SOFT_ABORT(xrApplyHapticFeedback(xr_session.get(), &hapticInfo, (XrHapticBaseHeader*)&vibration));
-						break;
+					for (const auto& controller : legacyControllers) {
+						if (controller.handPathXr == getInfo->subactionPath && controller.haptic) {
+							SendHaptic(controller.haptic, XR_NULL_PATH, 0, 0, 0, 0.25f);
+							break;
+						}
 					}
 				}
 			}
@@ -1627,7 +1660,7 @@ EVRInputError BaseInput::GetDigitalActionData(VRActionHandle_t action, InputDigi
 		pActionData->bState = state.currentState;
 		pActionData->bActive = state.isActive;
 		pActionData->bChanged = state.changedSinceLastSync;
-		// TODO implement fUpdateTime
+		pActionData->fUpdateTime = ActionTimeOffset(state.lastChangeTime, inputSampleTime);
 		pActionData->activeOrigin = activeOriginFromSubaction(act, allSubactionPathNames[i].c_str());
 	}
 
@@ -1703,6 +1736,7 @@ EVRInputError BaseInput::GetAnalogActionData(VRActionHandle_t action, InputAnalo
 			pActionData->y = 0;
 			pActionData->z = 0;
 			pActionData->bActive = state.isActive;
+			pActionData->fUpdateTime = ActionTimeOffset(state.lastChangeTime, inputSampleTime);
 			pActionData->activeOrigin = activeOriginFromSubaction(act, allSubactionPathNames[i].c_str());
 
 			if (syncSerial > act->previousSerial) {
@@ -1758,6 +1792,7 @@ EVRInputError BaseInput::GetAnalogActionData(VRActionHandle_t action, InputAnalo
 			pActionData->y = normalizedState.y;
 			pActionData->z = 0;
 			pActionData->bActive = state.isActive;
+			pActionData->fUpdateTime = ActionTimeOffset(state.lastChangeTime, inputSampleTime);
 			pActionData->activeOrigin = activeOriginFromSubaction(act, allSubactionPathNames[i].c_str());
 
 			if (syncSerial > act->previousSerial) {
@@ -1804,7 +1839,7 @@ EVRInputError BaseInput::GetPoseActionData(VRActionHandle_t action, ETrackingUni
 
 		dev->GetPose(eOrigin, &pActionData->pose, ETrackingStateType::TrackingStateType_Now);
 		pActionData->bActive = pActionData->pose.bPoseIsValid && pActionData->pose.bDeviceIsConnected;
-		pActionData->activeOrigin = vr::k_ulInvalidInputValueHandle; // TODO implement activeOrigin
+		GetInputSourceHandle(allSubactionPathNames[act->skeletalHand].c_str(), &pActionData->activeOrigin);
 
 		return vr::VRInputError_None;
 	}
@@ -1845,7 +1880,6 @@ EVRInputError BaseInput::GetPoseActionData(VRActionHandle_t action, ETrackingUni
 		// Regardless of whether valid data is available, this action is bound
 		pActionData->bActive = true;
 
-		// TODO make sure this is correct
 		pActionData->activeOrigin = activeOriginFromSubaction(act, allSubactionPathNames[handNum].c_str());
 
 		vr::TrackedDevicePose_t rawPose = {};
@@ -1975,20 +2009,65 @@ EVRInputError BaseInput::SetDominantHand(vr::ETrackedControllerRole eDominantHan
 		return VRInputError_PermissionDenied;
 	}
 }
+// OpenVR hand skeleton order. The five auxiliary bones are children of
+// the root, independent of the articulated finger chains.
+struct HandBone {
+	BoneIndex_t parent;
+	const char* name;
+};
+static constexpr HandBone handBones[] = {
+	{ -1, "root" }, { 0, "wrist" },
+	{ 1, "thumb0" }, { 2, "thumb1" }, { 3, "thumb2" }, { 4, "thumb3" },
+	{ 1, "index0" }, { 6, "index1" }, { 7, "index2" }, { 8, "index3" }, { 9, "index4" },
+	{ 1, "middle0" }, { 11, "middle1" }, { 12, "middle2" }, { 13, "middle3" }, { 14, "middle4" },
+	{ 1, "ring0" }, { 16, "ring1" }, { 17, "ring2" }, { 18, "ring3" }, { 19, "ring4" },
+	{ 1, "pinky0" }, { 21, "pinky1" }, { 22, "pinky2" }, { 23, "pinky3" }, { 24, "pinky4" },
+	{ 0, "aux_thumb" }, { 0, "aux_index" }, { 0, "aux_middle" }, { 0, "aux_ring" }, { 0, "aux_pinky" },
+};
+
 EVRInputError BaseInput::GetBoneCount(VRActionHandle_t action, uint32_t* pBoneCount)
 {
-	// Maybe we should check the action?
-	*pBoneCount = (int)eBone_Count;
-	return vr::VRInputError_None;
+	static_assert(std::size(handBones) == eBone_Count);
+	if (!pBoneCount)
+		return VRInputError_InvalidParam;
+	GET_ACTION_FROM_HANDLE(act, action);
+	if (act->type != ActionType::Skeleton)
+		return VRInputError_WrongType;
+	*pBoneCount = eBone_Count;
+	return VRInputError_None;
 }
+
 EVRInputError BaseInput::GetBoneHierarchy(VRActionHandle_t action, VR_ARRAY_COUNT(unIndexArayCount) BoneIndex_t* pParentIndices, uint32_t unIndexArayCount)
 {
-	STUBBED();
+	GET_ACTION_FROM_HANDLE(act, action);
+	if (act->type != ActionType::Skeleton)
+		return VRInputError_WrongType;
+	if (unIndexArayCount < eBone_Count)
+		return VRInputError_InvalidBoneCount;
+	if (!pParentIndices)
+		return VRInputError_InvalidParam;
+	for (size_t i = 0; i < std::size(handBones); ++i)
+		pParentIndices[i] = handBones[i].parent;
+	return VRInputError_None;
 }
+
 EVRInputError BaseInput::GetBoneName(VRActionHandle_t action, BoneIndex_t nBoneIndex, VR_OUT_STRING() char* pchBoneName, uint32_t unNameBufferSize)
 {
-	STUBBED();
+	GET_ACTION_FROM_HANDLE(act, action);
+	if (act->type != ActionType::Skeleton)
+		return VRInputError_WrongType;
+	if (nBoneIndex < 0 || nBoneIndex >= eBone_Count)
+		return VRInputError_InvalidBoneIndex;
+	const char* name = handBones[nBoneIndex].name;
+	const size_t required = strlen(name) + 1;
+	if (unNameBufferSize < required)
+		return VRInputError_BufferTooSmall;
+	if (!pchBoneName)
+		return VRInputError_InvalidParam;
+	memcpy(pchBoneName, name, required);
+	return VRInputError_None;
 }
+
 EVRInputError BaseInput::GetSkeletalReferenceTransforms(VRActionHandle_t actionHandle, EVRSkeletalTransformSpace eTransformSpace, EVRSkeletalReferencePose eReferencePose, VR_ARRAY_COUNT(unTransformArrayCount) VRBoneTransform_t* pTransformArray, uint32_t unTransformArrayCount)
 {
 	GET_ACTION_FROM_HANDLE(act, actionHandle);
@@ -2269,38 +2348,114 @@ EVRInputError BaseInput::DecompressSkeletalBoneData(const void* pvCompressedBuff
 	STUBBED();
 }
 
+static EVRInputError ApplyHaptic(const oovr::haptics::Queue::Event& event)
+{
+	XrHapticActionInfo info{ XR_TYPE_HAPTIC_ACTION_INFO };
+	info.action = event.action;
+	info.subactionPath = event.path;
+	XrHapticVibration vibration{ XR_TYPE_HAPTIC_VIBRATION };
+	vibration.duration = event.pulse.duration;
+	vibration.frequency = event.pulse.frequency;
+	vibration.amplitude = event.pulse.amplitude;
+	XrResult result = event.pulse.amplitude == 0
+	    ? xrStopHapticFeedback(event.session, &info)
+	    : xrApplyHapticFeedback(event.session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+
+	// XR_SESSION_NOT_FOCUSED is a success status. A failed controller
+	// output must not terminate the renderer or interrupt another hand.
+	if (XR_SUCCEEDED(result))
+		return VRInputError_None;
+
+	OOVR_LOG_ONCEF("Haptic output failed (%d)", static_cast<int>(result));
+	switch (result) {
+	case XR_ERROR_ACTION_TYPE_MISMATCH: return VRInputError_WrongType;
+	case XR_ERROR_ACTIONSET_NOT_ATTACHED: return VRInputError_NoActiveActionSet;
+	case XR_ERROR_HANDLE_INVALID: return VRInputError_InvalidHandle;
+	case XR_ERROR_PATH_UNSUPPORTED:
+	case XR_ERROR_PATH_INVALID: return VRInputError_InvalidDevice;
+	case XR_ERROR_VALIDATION_FAILURE: return VRInputError_InvalidParam;
+	default: return VRInputError_IPCError;
+	}
+}
+
+void BaseInput::PumpHaptics()
+{
+	if (!hapticQueue.Pending())
+		return;
+	auto lock = xr_session.lock_shared();
+	hapticQueue.Pump(oovr::haptics::Queue::Clock::now(), xr_session.get(), ApplyHaptic);
+}
+
+EVRInputError BaseInput::SendHaptic(XrAction action, XrPath path, double delay, double seconds, float frequency, float amplitude)
+{
+	if (!oovr_global_configuration.Haptics())
+		return VRInputError_None;
+	if (!action)
+		return VRInputError_InvalidHandle;
+
+	using Queue = oovr::haptics::Queue;
+	using Clock = Queue::Clock;
+	const auto now = Clock::now();
+	if (!std::isfinite(delay) || delay < 0 || delay >= std::chrono::duration<double>(Clock::time_point::max() - now).count())
+		return VRInputError_InvalidParam;
+
+	oovr::haptics::Pulse pulse;
+	if (!oovr::haptics::Translate(seconds, frequency, amplitude, pulse))
+		return VRInputError_InvalidParam;
+	if (amplitude > 1)
+		OOVR_LOG_ONCEF("Clamping haptic amplitude %g to 1", amplitude);
+
+	auto lock = xr_session.lock_shared();
+	if (!xr_session.get())
+		return VRInputError_NoActiveActionSet;
+	const auto start = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delay));
+	Queue::Event event{ start, xr_session.get(), action, path, pulse };
+	if (delay == 0)
+		return ApplyHaptic(event);
+	return hapticQueue.Schedule(event) ? VRInputError_None : VRInputError_MaxCapacityReached;
+}
+
 EVRInputError BaseInput::TriggerHapticVibrationAction(VRActionHandle_t action, float fStartSecondsFromNow, float fDurationSeconds,
     float fFrequency, float fAmplitude, VRInputValueHandle_t ulRestrictToDevice)
 {
 	GET_ACTION_FROM_HANDLE(act, action);
+	if (act->type != ActionType::Vibration)
+		return VRInputError_WrongType;
 
-	if (act->type != ActionType::Vibration) {
-		OOVR_ABORTF("Cannot trigger vibration on non-vibration (type=%d) action '%s'", static_cast<int>(act->type), act->fullName.c_str());
-	}
-
-	// TODO check the subaction stuff works properly
-	XrPath subactionPath = XR_NULL_PATH;
+	XrPath path = XR_NULL_PATH;
 	if (ulRestrictToDevice != vr::k_ulInvalidInputValueHandle) {
-		std::shared_ptr<ITrackedDevice> dev = ivhToDev(ulRestrictToDevice);
-		if (dev && dev->GetHand() != ITrackedDevice::HAND_NONE) {
-			LegacyControllerActions& ctrl = legacyControllers[dev->GetHand()];
-			subactionPath = ctrl.handPathXr;
-		}
+		const auto* source = FindSource(ulRestrictToDevice);
+		if (!source || source->devicePathString.empty())
+			return VRInputError_InvalidDevice;
+		path = source->devicePath;
 	}
+	return SendHaptic(act->xr, path, fStartSecondsFromNow, fDurationSeconds, fFrequency, fAmplitude);
+}
 
-	XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
-	info.action = act->xr;
-	info.subactionPath = subactionPath;
-
-	// TODO implement fStartSecondsFromNow - just assume most games leave it at or very close to zero
-
-	XrHapticVibration vibration = { XR_TYPE_HAPTIC_VIBRATION };
-	vibration.frequency = fFrequency == 0.0f ? XR_FREQUENCY_UNSPECIFIED : fFrequency;
-	vibration.duration = (int)(fDurationSeconds * 1000000000.0f);
-	vibration.amplitude = fAmplitude;
-
-	OOVR_FAILED_XR_ABORT(xrApplyHapticFeedback(xr_session.get(), &info, (XrHapticBaseHeader*)&vibration));
-
+// Source counts and path formats are runtime-dependent. Query the count
+// first, and tolerate a binding change between the two enumeration calls.
+static EVRInputError BoundSources(XrAction action, std::vector<std::string>& sources)
+{
+	sources.clear();
+	if (!action)
+		return VRInputError_NoData;
+	auto lock = xr_session.lock_shared();
+	if (!xr_session.get())
+		return VRInputError_NoActiveActionSet;
+	XrBoundSourcesForActionEnumerateInfo request{ XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO };
+	request.action = action;
+	uint32_t count = 0;
+	if (XR_FAILED(xrEnumerateBoundSourcesForAction(xr_session.get(), &request, 0, &count, nullptr)))
+		return VRInputError_NoData;
+	std::vector<XrPath> paths(count);
+	if (count && XR_FAILED(xrEnumerateBoundSourcesForAction(xr_session.get(), &request, count, &count, paths.data())))
+		return VRInputError_NoData;
+	for (uint32_t i = 0; i < count; ++i) {
+		char path[XR_MAX_PATH_LENGTH]{};
+		uint32_t length;
+		if (XR_SUCCEEDED(xrPathToString(xr_instance, paths[i], sizeof(path), &length, path)))
+			sources.emplace_back(path);
+	}
 	return VRInputError_None;
 }
 
@@ -2309,51 +2464,52 @@ EVRInputError BaseInput::GetActionOrigins(VRActionSetHandle_t actionSetHandle, V
 {
 	GET_ACTION_SET_FROM_HANDLE(set, actionSetHandle);
 	GET_ACTION_FROM_HANDLE(act, digitalActionHandle);
+	if (act->set != set || (!originsOut && originOutCount))
+		return VRInputError_InvalidParam;
+	if (originsOut)
+		std::fill_n(originsOut, originOutCount, vr::k_ulInvalidInputValueHandle);
 
-	// TODO find something that passes in non-matching values and see what results it wants, or try it with SteamVR
-	if (act->set != set) {
-		OOVR_ABORTF("GetActionOrigins: set mismatch %s vs %s", set->name.c_str(), act->fullName.c_str());
+	std::vector<std::string> sources;
+	if (act->type == ActionType::Skeleton) {
+		sources.push_back(allSubactionPathNames[act->skeletalHand]);
+	} else if (act->type == ActionType::Pose) {
+		for (auto hand : { ITrackedDevice::HAND_LEFT, ITrackedDevice::HAND_RIGHT }) {
+			const auto dev = BackendManager::Instance().GetDeviceByHand(hand);
+			const auto& bindings = hand == ITrackedDevice::HAND_LEFT ? act->poseBindingsLeft : act->poseBindingsRight;
+			if (dev && bindings.count(dev->GetInteractionProfile()))
+				sources.push_back(allSubactionPathNames[hand]);
+		}
+	} else {
+		const auto result = BoundSources(act->xr, sources);
+		if (result != VRInputError_None)
+			return result;
 	}
 
-	if (act->type == ActionType::Skeleton || act->type == ActionType::Pose) {
-		// TODO what should this do?
-		OOVR_SOFT_ABORT("Skeleton and pose action origins not implemented, returning error");
-		return VRInputError_InvalidHandle;
+	uint32_t written = 0;
+	for (const auto& path : sources) {
+		if (written == originOutCount)
+			return VRInputError_MaxCapacityReached;
+		const auto result = GetInputSourceHandle(path.c_str(), &originsOut[written++]);
+		if (result != VRInputError_None)
+			return result;
 	}
-
-	ZeroMemory(originsOut, originOutCount * sizeof(*originsOut));
-
-	std::set<std::string> sources;
-	XrBoundSourcesForActionEnumerateInfo info = { XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO };
-	info.action = act->xr;
-
-	// 20 will be more than enough, saves a second call
-	XrPath tmp[20];
-	uint32_t count;
-	OOVR_FAILED_XR_ABORT(xrEnumerateBoundSourcesForAction(xr_session.get(), &info, std::size(tmp), &count, tmp));
-
-	// Now for each source find the /user/hand/abc substring that it starts with
-	char buff[XR_MAX_PATH_LENGTH + 1];
-	for (uint32_t i = 0; i < count; i++) {
-		uint32_t len;
-		OOVR_FAILED_XR_ABORT(xrPathToString(xr_instance, tmp[i], XR_MAX_PATH_LENGTH, &len, buff));
-
-		std::string path(buff, len);
-		int endOfHandPos = path.find('/', strlen("/user/hand/") + 1);
-		path.erase(endOfHandPos);
-		sources.insert(std::move(path));
-	}
-
-	// Copy out the sources
-	uint32_t i = 0;
-	for (const std::string& path : sources) {
-		if (i >= originOutCount)
-			return vr::VRInputError_MaxCapacityReached; // TODO check this is correct
-		OOVR_FALSE_ABORT(GetInputSourceHandle(path.c_str(), &originsOut[i]) == vr::VRInputError_None);
-		i++;
-	}
-
 	return VRInputError_None;
+}
+
+// Keep the device path and physical input component distinct. A pose
+// component has the same name here as it does in the render model.
+static std::string ComponentName(const std::string& path)
+{
+	const size_t input = path.find("/input/");
+	if (input == std::string::npos)
+		return {};
+	const size_t start = input + 7;
+	const auto name = path.substr(start, path.find('/', start) - start);
+	if (name == "aim")
+		return "tip";
+	if (name == "grip" && path.ends_with("/pose"))
+		return "handgrip";
+	return name;
 }
 
 EVRInputError BaseInput::GetOriginLocalizedName(VRInputValueHandle_t origin, VR_OUT_STRING() char* pchNameArray, uint32_t unNameArraySize)
@@ -2364,7 +2520,8 @@ EVRInputError BaseInput::GetOriginLocalizedName(VRInputValueHandle_t origin, VR_
 EVRInputError BaseInput::GetOriginLocalizedName(VRInputValueHandle_t origin, VR_OUT_STRING() char* pchNameArray, uint32_t unNameArraySize,
     uint64_t unStringSectionsToInclude)
 {
-	if (origin == vr::k_ulInvalidInputValueHandle)
+	const auto* source = FindSource(origin);
+	if (!source || source->devicePathString.empty())
 		return vr::VRInputError_InvalidHandle;
 
 	std::shared_ptr<ITrackedDevice> dev = ivhToDev(origin);
@@ -2396,8 +2553,9 @@ EVRInputError BaseInput::GetOriginLocalizedName(VRInputValueHandle_t origin, VR_
 	}
 
 	if (unStringSectionsToInclude & VRInputString_InputSource) {
-		// TODO: what should go here?
-		// name += "Something ";
+		const auto component = ComponentName(source->path);
+		if (!component.empty())
+			name += component + " ";
 	}
 
 	if (name.size() > 0) {
@@ -2418,95 +2576,80 @@ EVRInputError BaseInput::GetOriginLocalizedName(VRInputValueHandle_t origin, VR_
 
 EVRInputError BaseInput::GetOriginTrackedDeviceInfo(VRInputValueHandle_t origin, InputOriginInfo_t* info, uint32_t unOriginInfoSize)
 {
-	memset(info, 0, unOriginInfoSize);
-	OOVR_FALSE_ABORT(unOriginInfoSize == sizeof(InputOriginInfo_t));
-
-	if (origin == vr::k_ulInvalidInputValueHandle)
-		return vr::VRInputError_InvalidHandle;
-
-	std::shared_ptr<ITrackedDevice> dev = ivhToDev(origin);
-
+	if (!info || unOriginInfoSize != sizeof(*info))
+		return VRInputError_InvalidParam;
+	*info = {};
+	const auto* source = FindSource(origin);
+	if (!source || source->devicePathString.empty())
+		return VRInputError_InvalidHandle;
+	const auto dev = ivhToDev(origin);
 	if (!dev)
-		return vr::VRInputError_InvalidHandle;
-
+		return VRInputError_InvalidDevice;
 	info->trackedDeviceIndex = dev->DeviceIndex();
-	info->devicePath = origin;
-	strcpy_arr(info->rchRenderModelComponentName, "getorigintrackeddeviceinfo_testing"); // TODO figure out how this should work
-
-	return VRInputError_None;
+	const auto component = ComponentName(source->path);
+	if (component.size() >= sizeof(info->rchRenderModelComponentName))
+		return VRInputError_BufferTooSmall;
+	strcpy_arr(info->rchRenderModelComponentName, component.c_str());
+	return GetInputSourceHandle(source->devicePathString.c_str(), &info->devicePath);
 }
 
 /** Retrieves useful information about the bindings for an action */
 EVRInputError BaseInput::GetActionBindingInfo(VRActionHandle_t actionHandle, OOVR_InputBindingInfo_t* bindingInfo,
     uint32_t unBindingInfoSize, uint32_t unBindingInfoCount, uint32_t* punReturnedBindingInfoCount)
 {
-	memset(bindingInfo, 0, unBindingInfoSize * unBindingInfoCount);
 	if (punReturnedBindingInfoCount)
 		*punReturnedBindingInfoCount = 0;
-
-	OOVR_FALSE_ABORT(unBindingInfoSize == sizeof(OOVR_InputBindingInfo_t));
-
-	// FIXME support any number of sources
-	// TODO does this support passing in unBindingInfoSize=0 and reading the required size? Check with SteamVR.
+	// IVRInput_007 predates the rchInputSourceType field. Use the
+	// caller's stride for every element of an older binding array.
+	if ((unBindingInfoSize != sizeof(*bindingInfo) && unBindingInfoSize != offsetof(OOVR_InputBindingInfo_t, rchInputSourceType)) ||
+	    (unBindingInfoCount && !bindingInfo))
+		return VRInputError_InvalidParam;
 	GET_ACTION_FROM_HANDLE(action, actionHandle);
+	std::vector<std::string> sources;
+	const auto result = BoundSources(action->xr, sources);
+	if (result != VRInputError_None)
+		return result;
 
-	XrBoundSourcesForActionEnumerateInfo enumInfo = { XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO };
-	enumInfo.action = action->xr;
-	uint32_t sourcesCount;
-	OOVR_FAILED_XR_ABORT(xrEnumerateBoundSourcesForAction(xr_session.get(), &enumInfo, 0, &sourcesCount, nullptr));
-	std::vector<XrPath> boundActionPaths(sourcesCount);
-	OOVR_FAILED_XR_ABORT(xrEnumerateBoundSourcesForAction(xr_session.get(), &enumInfo, boundActionPaths.size(), &sourcesCount, boundActionPaths.data()));
-
-	// TODO should we return an error if there are no sources bound?
-
-	size_t count = boundActionPaths.size();
-	if (count > unBindingInfoCount)
-		count = unBindingInfoCount;
-	if (punReturnedBindingInfoCount)
-		*punReturnedBindingInfoCount = count;
-
-	for (size_t i = 0; i < count; i++) {
-		OOVR_InputBindingInfo_t& info = bindingInfo[i];
-		XrPath path = boundActionPaths.at(i);
-
-		uint32_t pathLen;
-		OOVR_FAILED_XR_ABORT(xrPathToString(xr_instance, path, 0, &pathLen, nullptr));
-		std::vector<char> chars(pathLen);
-		OOVR_FAILED_XR_ABORT(xrPathToString(xr_instance, path, chars.size(), &pathLen, chars.data()));
-		std::string pathStr(chars.data(), chars.size());
-
+	// OpenXR can return opaque paths. Only expose sources that can be
+	// represented as an OpenVR device, component and optional slot.
+	uint32_t written = 0;
+	for (const auto& path : sources) {
 		std::vector<std::string> parts;
-		stringSplit(pathStr, parts);
+		stringSplit(path, parts);
+		if (parts.size() < 5 || parts[0] != "user" || parts[1] != "hand" ||
+		    (parts[3] != "input" && parts[3] != "output"))
+			continue;
+		const auto device = pathFromParts({ parts[0], parts[1], parts[2] });
+		const auto input = pathFromParts({ parts[3], parts[4] });
+		const auto& control = parts[4];
+		const char* mode = "button";
+		if (parts[3] == "output")
+			mode = "vibration";
+		else if (control == "thumbstick" || control == "joystick")
+			mode = "joystick";
+		else if (control == "trackpad")
+			mode = "trackpad";
+		else if (control == "trigger" || control == "squeeze" || action->type == ActionType::Vector1)
+			mode = "trigger";
+		else if (action->type == ActionType::Vector2)
+			mode = "joystick";
 
-		// The last part of the string - which is something like '/user/hand/right/input/a/click' - is the mode
-		strcpy_arr(info.rchModeName, parts.back().c_str());
-
-		// Hardcode the first three parts of the string as being the device path, and the 4th and 5th ones as
-		// being the input path.
-		std::string devicePath = pathFromParts({ parts.at(0), parts.at(1), parts.at(2) });
-		std::string inputPath = pathFromParts({ parts.at(3), parts.at(4) });
-		strcpy_arr(info.rchDevicePathName, devicePath.c_str());
-		strcpy_arr(info.rchInputPathName, inputPath.c_str());
-
-		// FIXME replace this initial hacky thing
-		switch (action->type) {
-		case ActionType::Boolean:
-			strcpy_arr(bindingInfo->rchModeName, "button");
-			strcpy_arr(bindingInfo->rchInputSourceType, "button");
-			break;
-		case ActionType::Vector1:
-			strcpy_arr(bindingInfo->rchModeName, "trigger");
-			strcpy_arr(bindingInfo->rchInputSourceType, "trigger");
-			break;
-		case ActionType::Vector2:
-			strcpy_arr(bindingInfo->rchModeName, "joystick");
-			strcpy_arr(bindingInfo->rchInputSourceType, "joystick");
-			break;
-		default:
-			OOVR_ABORTF("Unimplemented action type %d for %s", static_cast<int>(action->type), pathStr.c_str());
-		}
+		OOVR_InputBindingInfo_t info{};
+		if (device.size() >= sizeof(info.rchDevicePathName) || input.size() >= sizeof(info.rchInputPathName) ||
+		    (parts.size() > 5 && parts[5].size() >= sizeof(info.rchSlotName)))
+			continue;
+		strcpy_arr(info.rchDevicePathName, device.c_str());
+		strcpy_arr(info.rchInputPathName, input.c_str());
+		strcpy_arr(info.rchModeName, mode);
+		strcpy_arr(info.rchInputSourceType, mode);
+		if (parts.size() > 5)
+			strcpy_arr(info.rchSlotName, parts[5].c_str());
+		if (written < unBindingInfoCount)
+			memcpy(reinterpret_cast<char*>(bindingInfo) + static_cast<size_t>(written) * unBindingInfoSize, &info, unBindingInfoSize);
+		++written;
 	}
-
+	if (punReturnedBindingInfoCount)
+		*punReturnedBindingInfoCount = unBindingInfoCount ? (std::min)(written, unBindingInfoCount) : written;
 	return VRInputError_None;
 }
 
@@ -2525,7 +2668,35 @@ EVRInputError BaseInput::GetComponentStateForBinding(const char* pchRenderModelN
     const OOVR_InputBindingInfo_t* pOriginInfo, uint32_t unBindingInfoSize, uint32_t unBindingInfoCount,
     vr::RenderModel_ComponentState_t* pComponentState)
 {
-	STUBBED();
+	if (!pComponentState || !pchComponentName || !pchRenderModelName || (!pOriginInfo && unBindingInfoCount))
+		return VRInputError_InvalidParam;
+	*pComponentState = {};
+	if (unBindingInfoSize != sizeof(*pOriginInfo))
+		return VRInputError_InvalidParam;
+
+	const std::string_view model(pchRenderModelName);
+	const bool left = model == "renderLeftHand";
+	if (!left && model != "renderRightHand")
+		return VRInputError_InvalidRenderModel;
+	const auto hand = left ? ITrackedDevice::HAND_LEFT : ITrackedDevice::HAND_RIGHT;
+	const std::string_view expected = left ? "/user/hand/left" : "/user/hand/right";
+	for (uint32_t i = 0; i < unBindingInfoCount; ++i) {
+		const auto& binding = pOriginInfo[i];
+		if (strncmp(binding.rchDevicePathName, expected.data(), sizeof(binding.rchDevicePathName)) != 0)
+			continue;
+		const auto* end = std::find(std::begin(binding.rchInputPathName), std::end(binding.rchInputPathName), '\0');
+		const std::string path(binding.rchInputPathName, end);
+		if (ComponentName(path) != pchComponentName)
+			continue;
+
+		OOVR_RenderModel_ComponentState_t state{};
+		if (!GetCreateBaseRenderModels()->TryGetComponentState(hand, pchComponentName, &state))
+			return VRInputError_NoData;
+		static_assert(sizeof(state) == sizeof(*pComponentState));
+		memcpy(pComponentState, &state, sizeof(state));
+		return VRInputError_None;
+	}
+	return VRInputError_NoData;
 }
 
 bool BaseInput::IsUsingLegacyInput()
@@ -2602,26 +2773,8 @@ bool BaseInput::checkRestrictToDevice(vr::VRInputValueHandle_t restrictToDevice,
 
 VRInputValueHandle_t BaseInput::activeOriginFromSubaction(Action* action, const char* subactionPath)
 {
-	// FIXME the docs for xrEnumerateBoundSourcesForAction are wrong and will be updated (source: rpavlik). They don't
-	//  have to return a path listed in the input profile, they can be literally anything (not even a /user/hand/<side>
-	//  prefix is guaranteed). Thus we'll need some sophisticated lying to the application about this.
-
-	// If it's time for an update and this isn't a virtual input, update its sources
 	if (syncSerial >= action->nextSourcesUpdate && action->xr) {
-		// Get the attached sources
-		XrBoundSourcesForActionEnumerateInfo enumInfo = { XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO };
-		enumInfo.action = action->xr;
-		OOVR_FAILED_XR_ABORT(xrEnumerateBoundSourcesForAction(xr_session.get(), &enumInfo,
-		    std::size(action->sources), &action->sourcesCount, action->sources));
-
-		// Convert the source paths to strings
-		char buff[256];
-		for (int i = 0; i < (int)action->sourcesCount; i++) {
-			ZeroMemory(buff, sizeof(buff));
-			uint32_t length;
-			OOVR_FAILED_XR_ABORT(xrPathToString(xr_instance, action->sources[i], sizeof(buff) - 1, &length, buff));
-			action->sourceNames[i] = buff;
-		}
+		BoundSources(action->xr, action->sourceNames);
 
 		// Wait 200 updates. This obviously depends on the framerate but probably only changes if a device is
 		// disconnected or reconnected. It's unlikely it'll be an issue, but just in case randomise the timer
@@ -2630,19 +2783,16 @@ VRInputValueHandle_t BaseInput::activeOriginFromSubaction(Action* action, const 
 	}
 
 	// Go through the input sources and find the first one that starts with the subaction path
-	for (int i = 0; i < (int)action->sourcesCount; i++) {
-		const std::string& str = action->sourceNames[i];
-		if (strncmp(str.c_str(), subactionPath, strlen(subactionPath)) == 0) {
+	const size_t length = strlen(subactionPath);
+	for (const auto& str : action->sourceNames) {
+		if (str.starts_with(subactionPath) && (str.size() == length || str[length] == '/')) {
 			VRInputValueHandle_t handle;
 			OOVR_FALSE_ABORT(GetInputSourceHandle(str.c_str(), &handle) == vr::VRInputError_None);
 			return handle;
 		}
 	}
 
-	// Couldn't find one? Just use the subaction path as the device itself. Kinda ugly but it's unlikely to cause
-	// an actual crash, and we'll soft-abort on it since this shouldn't actually happen, unless the user has just
-	// connected a device and pressed a button before it had time to update.
-	OOVR_SOFT_ABORTF("Couldn't find matching source for subaction path '%s' on action '%s'", subactionPath, action->fullName.c_str());
+	// Virtual pose bindings and opaque runtime paths have no component.
 	VRInputValueHandle_t handle;
 	OOVR_FALSE_ABORT(GetInputSourceHandle(subactionPath, &handle) == vr::VRInputError_None);
 	return handle;
@@ -2739,27 +2889,18 @@ bool BaseInput::GetLegacyControllerState(vr::TrackedDeviceIndex_t controllerDevi
 	return true;
 }
 
+EVRInputError BaseInput::TriggerControllerHaptic(TrackedDeviceIndex_t index, double duration, float frequency, float amplitude)
+{
+	const int hand = DeviceIndexToHandId(index);
+	if (hand != ITrackedDevice::HAND_LEFT && hand != ITrackedDevice::HAND_RIGHT)
+		return VRInputError_InvalidDevice;
+	// Legacy vibration actions are distinct per hand, without subactions.
+	return SendHaptic(legacyControllers[hand].haptic, XR_NULL_PATH, 0, duration, frequency, amplitude);
+}
+
 void BaseInput::TriggerLegacyHapticPulse(vr::TrackedDeviceIndex_t controllerDeviceIndex, uint64_t durationNanos)
 {
-	int hand = DeviceIndexToHandId(controllerDeviceIndex);
-	if (hand == -1)
-		return;
-	LegacyControllerActions& ctrl = legacyControllers[hand];
-
-	if (!ctrl.haptic) {
-		OOVR_LOG_ONCE("Cannot trigger haptic pulse, no haptic action present");
-		return;
-	}
-
-	XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
-	info.action = ctrl.haptic;
-
-	XrHapticVibration vibration = { XR_TYPE_HAPTIC_VIBRATION };
-	vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
-	vibration.duration = durationNanos;
-	vibration.amplitude = 1;
-
-	OOVR_FAILED_XR_ABORT(xrApplyHapticFeedback(xr_session.get(), &info, (XrHapticBaseHeader*)&vibration));
+	TriggerControllerHaptic(controllerDeviceIndex, static_cast<double>(durationNanos) / 1e9, 0, 1);
 }
 
 int BaseInput::DeviceIndexToHandId(vr::TrackedDeviceIndex_t idx)

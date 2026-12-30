@@ -172,6 +172,13 @@ private:
 	// with it, rather than crashing everything.
 	std::set<OverlayData*> validOverlays;
 
+	OverlayData* hoverTarget = nullptr;
+	vr::TrackedDeviceIndex_t pointerDevice = vr::k_unTrackedDeviceIndexInvalid;
+	uint64_t pointerButtons = 0;
+	void ClearHover(OverlayData* overlay);
+	bool PointerHit(vr::VROverlayHandle_t handle, vr::TrackedDeviceIndex_t device, OOVR_VROverlayIntersectionResults_t& hit);
+	vr::TrackedDeviceIndex_t FindPointer(vr::VROverlayHandle_t handle);
+
 	// This doesn't do a whole lot, since OOVR does this for every overlay
 	vr::VROverlayHandle_t highQualityOverlay;
 

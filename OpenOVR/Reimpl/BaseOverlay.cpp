@@ -3,6 +3,8 @@
 #include "../../DrvOpenXR/XrBackend.h"
 #include "BaseCompositor.h"
 #include "BaseOverlay.h"
+#include "BaseInput.h"
+#include "OverlayRay.h"
 #include "BaseSystem.h"
 #include "Compositor/compositor.h"
 #include "Drivers/Backend.h"
@@ -73,10 +75,10 @@ public:
 		return VROverlayError_InvalidHandle;                                          \
 	}
 
-#define USEHB()                                           \
-	OverlayData* overlay = (OverlayData*)ulOverlayHandle; \
-	if (!overlay || !overlays.count(overlay->key)) {      \
-		return false;                                     \
+#define USEHB()                                                                       \
+	OverlayData* overlay = (OverlayData*)ulOverlayHandle;                             \
+	if (!overlay || !validOverlays.count(overlay) || !overlays.count(overlay->key)) { \
+		return false;                                                                \
 	}
 
 BaseOverlay::~BaseOverlay()
@@ -213,6 +215,7 @@ EVROverlayError BaseOverlay::DestroyOverlay(VROverlayHandle_t ulOverlayHandle)
 		auto* backend = (XrBackend*)BackendManager::Instance().GetBackendInstance();
 		backend->UnregisterOverlayCompositor(comp);
 	}
+	ClearHover(overlay);
 	overlays.erase(overlay->key);
 	validOverlays.erase(overlay);
 	delete overlay;
@@ -601,6 +604,7 @@ EVROverlayError BaseOverlay::ShowOverlay(VROverlayHandle_t ulOverlayHandle)
 EVROverlayError BaseOverlay::HideOverlay(VROverlayHandle_t ulOverlayHandle)
 {
 	USEH();
+	ClearHover(overlay);
 	overlay->visible = false;
 	return VROverlayError_None;
 }
@@ -643,6 +647,8 @@ EVROverlayError BaseOverlay::SetOverlayInputMethod(VROverlayHandle_t ulOverlayHa
 {
 	USEH();
 
+	if (eInputMethod != overlay->inputMethod)
+		ClearHover(overlay);
 	overlay->inputMethod = eInputMethod;
 
 	return VROverlayError_None;
@@ -668,16 +674,118 @@ EVROverlayError BaseOverlay::SetOverlayMouseScale(VROverlayHandle_t ulOverlayHan
 }
 bool BaseOverlay::ComputeOverlayIntersection(VROverlayHandle_t ulOverlayHandle, const OOVR_VROverlayIntersectionParams_t* pParams, OOVR_VROverlayIntersectionResults_t* pResults)
 {
-	STUBBED();
+	USEHB();
+	auto* compositor = GetUnsafeBaseCompositor();
+	if (!compositor || !pParams || !pResults || pParams->eOrigin != compositor->GetTrackingSpace() ||
+	    !overlay->visible || !overlay->texture.handle || overlay->transformType != VROverlayTransform_Absolute ||
+	    overlay->layerQuad.space != xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace))
+		return false;
+	if (!oovr::IntersectFlatQuad(overlay->layerQuad, pParams->vSource.v, pParams->vDirection.v,
+	        pResults->vPoint.v, pResults->vUVs.v, pResults->fDistance))
+		return false;
+	pResults->vNormal = { 0, 0, 1 };
+	return true;
 }
+
+void BaseOverlay::ClearHover(OverlayData* overlay)
+{
+	if (hoverTarget == overlay) {
+		hoverTarget = nullptr;
+		pointerDevice = k_unTrackedDeviceIndexInvalid;
+		pointerButtons = 0;
+	}
+}
+
+bool BaseOverlay::PointerHit(VROverlayHandle_t handle, TrackedDeviceIndex_t device, OOVR_VROverlayIntersectionResults_t& hit)
+{
+	auto* compositor = GetUnsafeBaseCompositor();
+	auto controller = BackendManager::Instance().GetDevice(device);
+	if (!compositor || !controller || (controller->GetHand() != ITrackedDevice::HAND_LEFT && controller->GetHand() != ITrackedDevice::HAND_RIGHT))
+		return false;
+	TrackedDevicePose_t pose{};
+	OOVR_VROverlayIntersectionParams_t ray{};
+	ray.eOrigin = compositor->GetTrackingSpace();
+	controller->GetPose(ray.eOrigin, &pose, ETrackingStateType::TrackingStateType_Now);
+	if (!pose.bDeviceIsConnected || !pose.bPoseIsValid)
+		return false;
+	for (int i = 0; i < 3; ++i) {
+		ray.vSource.v[i] = pose.mDeviceToAbsoluteTracking.m[i][3];
+		ray.vDirection.v[i] = -pose.mDeviceToAbsoluteTracking.m[i][2];
+	}
+	return ComputeOverlayIntersection(handle, &ray, &hit);
+}
+
+TrackedDeviceIndex_t BaseOverlay::FindPointer(VROverlayHandle_t handle)
+{
+	auto* overlay = reinterpret_cast<OverlayData*>(handle);
+	OOVR_VROverlayIntersectionResults_t hit{};
+	if (hoverTarget == overlay) {
+		if (PointerHit(handle, pointerDevice, hit))
+			return pointerDevice;
+		ClearHover(overlay);
+	}
+	// Newer OpenVR interfaces omit the explicit mouse helper. Route only
+	// when a single controller points at this mouse-enabled overlay.
+	auto candidate = k_unTrackedDeviceIndexInvalid;
+	if (overlay->inputMethod == VROverlayInputMethod_Mouse && overlay->visible) {
+		for (auto hand : { ITrackedDevice::HAND_LEFT, ITrackedDevice::HAND_RIGHT }) {
+			const auto dev = BackendManager::Instance().GetDeviceByHand(hand);
+			if (dev && PointerHit(handle, dev->DeviceIndex(), hit)) {
+				if (candidate != k_unTrackedDeviceIndexInvalid)
+					return k_unTrackedDeviceIndexInvalid;
+				candidate = dev->DeviceIndex();
+			}
+		}
+	}
+	return candidate;
+}
+
 bool BaseOverlay::HandleControllerOverlayInteractionAsMouse(VROverlayHandle_t ulOverlayHandle, TrackedDeviceIndex_t unControllerDeviceIndex)
 {
-	STUBBED();
+	USEHB();
+	OOVR_VROverlayIntersectionResults_t hit{};
+	VRControllerState_t state{};
+	if (!PointerHit(ulOverlayHandle, unControllerDeviceIndex, hit) ||
+	    !GetUnsafeBaseSystem()->GetControllerState(unControllerDeviceIndex, &state, sizeof(state))) {
+		if (pointerDevice == unControllerDeviceIndex)
+			ClearHover(overlay);
+		return false;
+	}
+
+	if (hoverTarget != overlay || pointerDevice != unControllerDeviceIndex)
+		pointerButtons = 0;
+	hoverTarget = overlay;
+	pointerDevice = unControllerDeviceIndex;
+	auto& queue = overlay->eventQueue;
+	if (queue.size() >= 256)
+		return false;
+	VREvent_t event{};
+	event.trackedDeviceIndex = pointerDevice;
+	event.eventType = VREvent_MouseMove;
+	event.data.mouse.x = hit.vUVs.v[0] * overlay->mouseScale.v[0];
+	event.data.mouse.y = hit.vUVs.v[1] * overlay->mouseScale.v[1];
+	if (!queue.empty() && queue.back().eventType == VREvent_MouseMove)
+		queue.back() = event;
+	else
+		queue.push(event);
+	for (auto button : { k_EButton_SteamVR_Trigger, k_EButton_SteamVR_Touchpad }) {
+		const auto mask = ButtonMaskFromId(button);
+		if ((pointerButtons ^ state.ulButtonPressed) & mask) {
+			event.eventType = state.ulButtonPressed & mask ? VREvent_MouseButtonDown : VREvent_MouseButtonUp;
+			event.data.mouse.button = button == k_EButton_SteamVR_Trigger ? VRMouseButton_Left : VRMouseButton_Right;
+			queue.push(event);
+		}
+	}
+	pointerButtons = state.ulButtonPressed;
+	return true;
 }
+
 bool BaseOverlay::IsHoverTargetOverlay(VROverlayHandle_t ulOverlayHandle)
 {
-	STUBBED();
+	USEHB();
+	return FindPointer(ulOverlayHandle) != k_unTrackedDeviceIndexInvalid;
 }
+
 VROverlayHandle_t BaseOverlay::GetGamepadFocusOverlay()
 {
 	STUBBED();
@@ -708,7 +816,17 @@ EVROverlayError BaseOverlay::SetOverlayDualAnalogTransform(VROverlayHandle_t ulO
 }
 EVROverlayError BaseOverlay::TriggerLaserMouseHapticVibration(VROverlayHandle_t ulOverlayHandle, float fDurationSeconds, float fFrequency, float fAmplitude)
 {
-	STUBBED();
+	USEH();
+	auto* input = GetUnsafeBaseInput();
+	const auto device = FindPointer(ulOverlayHandle);
+	if (!input || device == k_unTrackedDeviceIndexInvalid)
+		return VROverlayError_InvalidTrackedDevice;
+	switch (input->TriggerControllerHaptic(device, fDurationSeconds, fFrequency, fAmplitude)) {
+	case VRInputError_None: return VROverlayError_None;
+	case VRInputError_InvalidParam: return VROverlayError_InvalidParameter;
+	case VRInputError_InvalidDevice: return VROverlayError_InvalidTrackedDevice;
+	default: return VROverlayError_RequestFailed;
+	}
 }
 EVROverlayError BaseOverlay::SetOverlayCursor(VROverlayHandle_t ulOverlayHandle, VROverlayHandle_t ulCursorHandle)
 {
@@ -751,6 +869,7 @@ EVROverlayError BaseOverlay::SetOverlayTexture(VROverlayHandle_t ulOverlayHandle
 EVROverlayError BaseOverlay::ClearOverlayTexture(VROverlayHandle_t ulOverlayHandle)
 {
 	USEH();
+	ClearHover(overlay);
 	overlay->texture = {};
 
 	if (std::shared_ptr<Compositor> comp = overlay->compositor.lock()) {

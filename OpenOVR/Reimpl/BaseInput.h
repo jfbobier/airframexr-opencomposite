@@ -4,6 +4,7 @@
 // FIXME don't do that, it's ugly and slows down the build when modifying headers
 
 #include "Drivers/Backend.h"
+#include "Haptics.h"
 #include <numbers>
 #include <span>
 #include <string>
@@ -402,6 +403,7 @@ public: // INTERNAL FUNCTIONS
 	 */
 	bool GetLegacyControllerState(vr::TrackedDeviceIndex_t controllerDeviceIndex, vr::VRControllerState_t* controllerState);
 
+	vr::EVRInputError TriggerControllerHaptic(vr::TrackedDeviceIndex_t index, double duration, float frequency, float amplitude);
 	void TriggerLegacyHapticPulse(vr::TrackedDeviceIndex_t controllerDeviceIndex, uint64_t durationNanos);
 
 	// aimPose defaults to false (grip), since OpenVR games are typically expecting a "raw"/natural controller pose, and
@@ -615,10 +617,6 @@ private:
 	};
 
 	struct Action {
-	private:
-		static constexpr size_t sources_size = 32;
-
-	public:
 		~Action(); // Must be defined non-inline to avoid it ending up in stubs.gen.cpp
 
 		// Since the list of VirtualInputs cannot be copied (only moved) we might as well make the
@@ -644,9 +642,7 @@ private:
 
 		// The action sources (paths like /user/hand/left/input/select/click, specifying an output of a physical
 		// control) this action is bound to. This is cached, and is updated by activeOriginFromSubaction.
-		XrPath sources[sources_size] = {};
-		std::string sourceNames[sources_size] = {};
-		uint32_t sourcesCount = 0; // Number of sources in the above that are defined
+		std::vector<std::string> sourceNames;
 		uint64_t nextSourcesUpdate = 0; // For caching, the next value of syncSerial this should update at
 
 		// Only used in the case of Pose actions, this is the action space for each subaction path
@@ -779,6 +775,12 @@ private:
 
 	// See GetSyncSerial
 	uint64_t syncSerial = 0;
+	XrTime inputSampleTime = 0;
+
+	oovr::haptics::Queue hapticQueue;
+	void PumpHaptics();
+	vr::EVRInputError SendHaptic(XrAction action, XrPath path, double delay, double seconds, float frequency, float amplitude);
+	const InputValueHandle* FindSource(vr::VRInputValueHandle_t handle) const;
 
 	// For some reason, the behavior is different for digital input actions
 	uint64_t syncSerialDigital = 0;

@@ -20,7 +20,9 @@ vr::EVRInputError CVRInput_004::GetSkeletalActionData(vr::VRActionHandle_t actio
 	unActionDataSize = sizeof(OOVR_InputSkeletalActionData_t);
 
 	// Load the required value
-	OOVR_FALSE_ABORT(base->GetBoneCount(action, &pActionData->boneCount) == vr::VRInputError_None);
+	const auto result = base->GetBoneCount(action, &pActionData->boneCount);
+	if (result != vr::VRInputError_None)
+		return result;
 
 	return base->GetSkeletalActionData(action, (OOVR_InputSkeletalActionData_t*)pActionData, unActionDataSize, ulRestrictToDevice);
 }
