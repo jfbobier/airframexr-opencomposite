@@ -139,15 +139,33 @@ DX11Compositor::~DX11Compositor()
 	device->Release();
 }
 
-void DX11Compositor::CheckCreateSwapChain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, bool cube)
+bool DX11Compositor::CanCropSideBySide(const vr::Texture_t& texture, const vr::VRTextureBounds_t& bounds)
+{
+	// The direct copy below only handles the exact left or right half.
+	// Arbitrary subrectangles, array slices and resolves stay on the old path.
+	if (bounds.vMin != 0.f || bounds.vMax != 1.f ||
+	    !((bounds.uMin == 0.f && bounds.uMax == 0.5f) || (bounds.uMin == 0.5f && bounds.uMax == 1.f)))
+		return false;
+
+	D3D11_TEXTURE2D_DESC desc;
+	static_cast<ID3D11Texture2D*>(texture.handle)->GetDesc(&desc);
+	if (desc.Width % 2 || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1)
+		return false;
+
+	// Only select the fast path for native four-channel RGBA/BGRA8 copies.
+	// A conversion draw may need the complete source texture.
+	DxgiFormatInfo info{};
+	if (!GetFormatInfo(desc.Format, info) ||
+	    (info.linear != DXGI_FORMAT_R8G8B8A8_UNORM && info.linear != DXGI_FORMAT_B8G8R8A8_UNORM))
+		return false;
+	return RuntimeOffersFormat(texture.eColorSpace == vr::ColorSpace_Linear ? info.linear : info.srgb);
+}
+
+void DX11Compositor::CheckCreateSwapChain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, bool cube,
+    const D3D11_TEXTURE2D_DESC& fullDesc)
 {
 	XrSwapchainCreateInfo& desc = createInfo;
-
-	auto* src = (ID3D11Texture2D*)texture->handle;
-
-	D3D11_TEXTURE2D_DESC srcDesc;
-	src->GetDesc(&srcDesc);
-	const D3D11_TEXTURE2D_DESC fullDesc = srcDesc; // before the bounds shrink it: the MSAA resolve targets match the source
+	auto srcDesc = fullDesc;
 
 	if (bounds) {
 		if (std::fabs(bounds->uMax - bounds->uMin) > 0.1)
@@ -295,7 +313,7 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 		return;
 	}
 
-	CheckCreateSwapChain(texture, bounds, false);
+	CheckCreateSwapChain(texture, bounds, false, srcDesc);
 
 	// First reserve an image from the swapchain
 	XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
@@ -475,7 +493,9 @@ void DX11Compositor::DrawToSwapchain(ID3D11Texture2D* tex, UINT slice, const vr:
 
 void DX11Compositor::InvokeCubemap(const vr::Texture_t* textures)
 {
-	CheckCreateSwapChain(&textures[0], nullptr, true);
+	D3D11_TEXTURE2D_DESC desc;
+	static_cast<ID3D11Texture2D*>(textures[0].handle)->GetDesc(&desc);
+	CheckCreateSwapChain(&textures[0], nullptr, true, desc);
 
 #ifdef OC_XR_PORT
 	ID3D11Texture2D* tex = nullptr;

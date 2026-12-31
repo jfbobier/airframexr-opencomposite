@@ -47,6 +47,10 @@ protected:
 	// invalid in OpenXR (XR_ERROR_SWAPCHAIN_RECT_INVALID), so such compositors always flip in the copy.
 	virtual bool CanInvertInCopy() { return false; }
 
+	// Can this backend copy just one half of a side-by-side texture into
+	// an eye-sized image? Other layouts keep their original imageRect.
+	virtual bool CanCropSideBySide(const vr::Texture_t&, const vr::VRTextureBounds_t&) { return false; }
+
 	// True if the runtime lists this format in xrEnumerateSwapchainFormats (also true if the list can't be read,
 	// so xrCreateSwapchain decides as before).
 	static bool RuntimeOffersFormat(int64_t format);

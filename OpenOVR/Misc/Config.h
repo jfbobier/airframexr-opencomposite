@@ -16,6 +16,7 @@ public:
 	inline bool StopOnSoftAbort() const { return stopOnSoftAbort; }
 	inline bool DX10Mode() const { return dx10Mode; }
 	inline bool EnableHiddenMeshFix() const { return enableHiddenMeshFix; }
+	bool CropSideBySide() const { return cropSideBySide; }
 	inline bool InvertUsingShaders() const { return invertUsingShaders; }
 	inline bool InitUsingVulkan() const { return initUsingVulkan; }
 	InitialFrameMode DeferInitialFrame() const { return deferInitialFrame; }
@@ -38,6 +39,7 @@ private:
 	bool dx10Mode = false;
 	bool enableHiddenMeshFix = true;
 	bool invertUsingShaders = false;
+	bool cropSideBySide = true;
 	bool initUsingVulkan = false;
 	InitialFrameMode deferInitialFrame = InitialFrameMode::Auto;
 	float hiddenMeshVerticalScale = 1.0f;

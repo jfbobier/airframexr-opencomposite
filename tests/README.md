@@ -76,3 +76,21 @@ for this test. API success alone cannot establish controller behavior.
 * Verify silence with `haptics=false`. For a visible flat absolute overlay,
   verify pointer feedback with one controller aimed at it. An ambiguous
   pointer without a known owner should produce no vibration.
+
+## D3D11 side-by-side regression check
+
+Use the stock OpenXR Simulator with D3D11 and 896 x 960 per eye. Compare two fresh sessions,
+first with the default configuration, then with `cropSideBySide=false` in `opencomposite.ini`.
+
+- Submit a single 1792 x 960 BGRA8 texture with distinct content in each half. Use normalized
+  horizontal bounds [0, 0.5] for the left eye and [0.5, 1] for the right, with full vertical bounds.
+- With the default configuration, expect two 896 x 960 swapchains and both view rectangles at
+  origin (0, 0). With cropping disabled, expect two 1792 x 960 swapchains and x offsets of 0 and
+  896. Check that the two eyes show the same content in both sessions.
+- Submit two separate 896 x 960 eye textures with full bounds. Both configurations should retain
+  their 896 x 960 dimensions. Check that partial bounds other than exact halves retain their
+  original subrectangles.
+
+The simulator logs swapchain dimensions. To inspect the submitted rectangles, place an empty
+JSON object in a file named `projection_log_dump_request` under `SIMXR_DATA_DIR` during rendering.
+Read `left_rect` and `right_rect` in the resulting `projection_log.json`.

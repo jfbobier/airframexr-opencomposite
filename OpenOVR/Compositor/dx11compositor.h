@@ -19,7 +19,9 @@ public:
 	ID3D11Device* GetDevice() { return device; }
 
 protected:
-	void CheckCreateSwapChain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, bool cube);
+	bool CanCropSideBySide(const vr::Texture_t& texture, const vr::VRTextureBounds_t& bounds) override;
+	void CheckCreateSwapChain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, bool cube,
+	    const D3D11_TEXTURE2D_DESC& fullDesc);
 
 	void ThrowIfFailed(HRESULT test);
 

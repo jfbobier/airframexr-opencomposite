@@ -155,6 +155,7 @@ int Config::ini_handler(void* user, const char* pSection,
 		CFGOPT(bool, dx10Mode);
 		CFGOPT(bool, enableHiddenMeshFix);
 		CFGOPT(bool, invertUsingShaders);
+		CFGOPT(bool, cropSideBySide);
 		CFGOPT(bool, initUsingVulkan);
 		CFGOPT(InitialFrameMode, deferInitialFrame);
 		CFGOPT(float, hiddenMeshVerticalScale);

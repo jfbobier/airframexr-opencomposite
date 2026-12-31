@@ -4,6 +4,24 @@ AirFrameXR's fork of [OpenComposite](https://gitlab.com/znixian/OpenOVR) (OpenVR
 (OpenVR) games on an OpenXR runtime without SteamVR. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) bundles it for OpenVR games; it works
 with any OpenXR runtime. An independent fork, not affiliated with the OpenComposite project. Upstream's README follows below.
 
+## Version 2.1.1
+
+The [Windows x64 release](https://github.com/jfbobier/airframexr-opencomposite/releases/tag/v2.1.1)
+includes automatic D3D11 startup handling, scheduled haptics, hand skeleton and input binding queries,
+and runtime display refresh detection.
+
+D3D11 now copies only the requested eye when a game submits the exact left or right half of a
+side-by-side texture. This is enabled by default for standard eye submissions with an even width,
+one mip, one slice, no multisampling and a native RGBA8 or BGRA8 copy format. Other layouts retain
+the existing path. To restore full-width copies, add `cropSideBySide=false` to `opencomposite.ini`
+and restart the game.
+
+In the stock simulator, Moss used two 896 x 960 destination images in place of two 1792 x 960
+images. Tiny Flock already submitted separate eye images. The reduced copy volume did not yield
+a consistent FPS improvement in these tests. See the [test instructions](tests/README.md).
+
+## Base fork
+
 `main` is upstream's `openxr` branch at `cff07db` plus:
 
 - **Upstream merge requests not merged there yet:** !185 (initialization order), !186 (dpad bindings in every action set, double-click counted

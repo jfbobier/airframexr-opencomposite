@@ -18,12 +18,14 @@ void Compositor::Invoke(const vr::Texture_t* texture, const vr::VRTextureBounds_
 	if (bounds && bounds->vMin == 0.0f && bounds->vMax == 1.0f && bounds->uMin == 0.0f && bounds->uMax == 1.0f)
 		bounds = nullptr;
 	bool flipped = bounds && bounds->vMin > bounds->vMax;
-	bool invertInCompositor = oovr_global_configuration.InvertUsingShaders() || (flipped && CanInvertInCopy());
-	CopyToSwapchain(texture, invertInCompositor ? bounds : nullptr, eye, submitFlags);
+	const bool copyBounds = oovr_global_configuration.InvertUsingShaders() || (flipped && CanInvertInCopy()) ||
+	    (eye && bounds && submitFlags == vr::Submit_Default && oovr_global_configuration.CropSideBySide() &&
+	        CanCropSideBySide(*texture, *bounds));
+	CopyToSwapchain(texture, copyBounds ? bounds : nullptr, eye, submitFlags);
 	subImage.swapchain = GetSwapChain();
 	subImage.imageArrayIndex = 0; // This is *not* the swapchain index
 	XrExtent2Di src = GetSrcSize();
-	CalculateViewport(invertInCompositor ? nullptr : bounds, src.width, src.height, true, subImage.imageRect);
+	CalculateViewport(copyBounds ? nullptr : bounds, src.width, src.height, true, subImage.imageRect);
 }
 
 bool Compositor::RuntimeOffersFormat(int64_t format)
